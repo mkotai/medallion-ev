@@ -3,3 +3,7 @@
 
 # Chat/file uploads (temporary, not project content)
 .temp/
+
+# Local tooling caches
+.ruff_cache/
+__pycache__/

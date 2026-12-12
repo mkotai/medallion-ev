@@ -1,0 +1,19 @@
+# sqlfluff config for this project (Snowflake).
+# Project conventions encoded here instead of reformatting the scripts:
+#   - 2-space indentation.
+#   - Object names UPPER (EV_DEMO.SILVER.EV_VEHICLE), column names lower:
+#     CP02 (consistent identifier case) excluded on purpose.
+#   - DDL column lists are vertically aligned for readability: LT01 excluded.
+#   - RF03 (qualify columns in single-table SELECT) excluded: adds noise in
+#     CTE-heavy Dynamic Table definitions.
+# Known parser gaps in sqlfluff (valid Snowflake, reported as PRS):
+#   GRANT DATABASE ROLE ..., COPY FILES INTO ..., SHOW ... LIKE ... IN SCHEMA.
+[sqlfluff]
+dialect = snowflake
+max_line_length = 130
+large_file_skip_byte_limit = 0
+exclude_rules = CP02, LT01, RF03
+
+[sqlfluff:indentation]
+indent_unit = space
+tab_space_size = 2

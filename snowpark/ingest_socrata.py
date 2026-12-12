@@ -1,6 +1,6 @@
 """Snowpark stored procedure: ingest Socrata JSON exports from a stage into Bronze.
 
-Deployed by sql/01_bronze.sql as EV_DEMO.BRONZE.SP_INGEST_SOCRATA(VARCHAR).
+Deployed by sql/02_bronze.sql as EV_DEMO.BRONZE.SP_INGEST_SOCRATA(VARCHAR).
 This file is the source of truth (lint + local tests); the DDL inlines it.
 
 Why parse at ingestion (not in a Silver UDTF):

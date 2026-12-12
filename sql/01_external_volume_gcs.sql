@@ -1,6 +1,6 @@
 -- =============================================================================
--- 01a_external_volume_gcs.sql — External volume for Silver Iceberg tables
--- Role: ACCOUNTADMIN (account-level object). Run before 02_silver.sql.
+-- 01_external_volume_gcs.sql — External volume for Silver Iceberg tables
+-- Role: ACCOUNTADMIN (account-level object). Run before 03_silver.sql.
 -- =============================================================================
 -- Decision: Silver = Iceberg on customer GCS (open access for external
 -- engines); Gold = native tables (Fail-safe + Snowflake-internal consumption).
