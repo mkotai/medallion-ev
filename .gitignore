@@ -1,0 +1,5 @@
+# Snowflake Workspaces internal cache (not project content)
+.snowflake/
+
+# Chat/file uploads (temporary, not project content)
+.temp/
