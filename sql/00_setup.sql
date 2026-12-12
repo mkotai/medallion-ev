@@ -59,14 +59,27 @@ CREATE DATABASE IF NOT EXISTS EV_DEMO
 -- 4. Schemas (separation of concerns)
 -- -----------------------------------------------------------------------------
 CREATE SCHEMA IF NOT EXISTS EV_DEMO.RAW          COMMENT = 'Landing: stages, file formats, Openflow targets';
-CREATE SCHEMA IF NOT EXISTS EV_DEMO.BRONZE       COMMENT = 'Raw JSON as VARIANT + load metadata (immutable)';
-CREATE SCHEMA IF NOT EXISTS EV_DEMO.SILVER       COMMENT = 'Typed, cleansed, validated, deduplicated + quarantine';
+CREATE SCHEMA IF NOT EXISTS EV_DEMO.BRONZE       COMMENT = 'Raw records by fieldName + file registry (append-only, Snowpark ingestion)';
+CREATE SCHEMA IF NOT EXISTS EV_DEMO.SILVER       COMMENT = 'Typed, cleansed, deduplicated (Iceberg on GCS for external engines) + quarantine';
 CREATE SCHEMA IF NOT EXISTS EV_DEMO.GOLD         COMMENT = 'Star schema + business aggregates (dbt / DT)';
-CREATE SCHEMA IF NOT EXISTS EV_DEMO.GOLD_ICEBERG COMMENT = 'Gold in Apache Iceberg on GCS for external engines';
 CREATE SCHEMA IF NOT EXISTS EV_DEMO.SEMANTIC     COMMENT = 'Semantic views, Cortex Agent, Streamlit apps';
 CREATE SCHEMA IF NOT EXISTS EV_DEMO.GOVERNANCE   COMMENT = 'Tags, masking / row access policies, custom DMFs';
 CREATE SCHEMA IF NOT EXISTS EV_DEMO.OPS          COMMENT = 'Tasks, DQ results, reconciliation, alerts, cost views';
 CREATE SCHEMA IF NOT EXISTS EV_DEMO.SHARE_VIEWS  COMMENT = 'Secure views = contract exposed via shares/listings';
+
+-- Time Travel per layer (Enterprise edition; DB default = 1 day)
+--   BRONZE 35: reprocessing source; monthly arrivals -> covers a full cycle to
+--              recover a bad load and protects incremental consumers (DT/streams).
+--   SILVER  7: Iceberg on GCS keeps older snapshots/files (billed by GCP);
+--              rebuildable from Bronze, so one week is enough.
+--   GOLD    1: rebuildable from Silver.
+--   OPS/GOVERNANCE 7: audit logs, DQ history, policies.
+ALTER SCHEMA EV_DEMO.RAW        SET DATA_RETENTION_TIME_IN_DAYS = 1;
+ALTER SCHEMA EV_DEMO.BRONZE     SET DATA_RETENTION_TIME_IN_DAYS = 35;
+ALTER SCHEMA EV_DEMO.SILVER     SET DATA_RETENTION_TIME_IN_DAYS = 7;
+ALTER SCHEMA EV_DEMO.GOLD       SET DATA_RETENTION_TIME_IN_DAYS = 1;
+ALTER SCHEMA EV_DEMO.OPS        SET DATA_RETENTION_TIME_IN_DAYS = 7;
+ALTER SCHEMA EV_DEMO.GOVERNANCE SET DATA_RETENTION_TIME_IN_DAYS = 7;
 
 -- -----------------------------------------------------------------------------
 -- 5. Analyst access (current + future objects, consumption layers only)
@@ -101,7 +114,6 @@ ALTER SCHEMA EV_DEMO.RAW          SET TAG EV_DEMO.GOVERNANCE.LAYER = 'landing';
 ALTER SCHEMA EV_DEMO.BRONZE       SET TAG EV_DEMO.GOVERNANCE.LAYER = 'bronze';
 ALTER SCHEMA EV_DEMO.SILVER       SET TAG EV_DEMO.GOVERNANCE.LAYER = 'silver';
 ALTER SCHEMA EV_DEMO.GOLD         SET TAG EV_DEMO.GOVERNANCE.LAYER = 'gold';
-ALTER SCHEMA EV_DEMO.GOLD_ICEBERG SET TAG EV_DEMO.GOVERNANCE.LAYER = 'gold';
 ALTER SCHEMA EV_DEMO.SHARE_VIEWS  SET TAG EV_DEMO.GOVERNANCE.LAYER = 'gold';
 ALTER SCHEMA EV_DEMO.SEMANTIC     SET TAG EV_DEMO.GOVERNANCE.LAYER = 'semantic';
 ALTER SCHEMA EV_DEMO.GOVERNANCE   SET TAG EV_DEMO.GOVERNANCE.LAYER = 'platform';
