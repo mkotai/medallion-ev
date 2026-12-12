@@ -1,0 +1,12 @@
+version: 2
+
+sources:
+  - name: silver
+    database: EV_DEMO
+    schema: SILVER
+    description: Silver layer, Dynamic Iceberg Tables on GCS (sql/03_silver.sql).
+    tables:
+      - name: EV_VEHICLE
+        description: One row per (dol_vehicle_id, snapshot_date).
+      - name: EV_VEHICLE_UTILITY
+        description: Vehicle x utility bridge with allocation_weight.

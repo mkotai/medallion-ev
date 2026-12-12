@@ -1,0 +1,72 @@
+version: 2
+
+models:
+  - name: dim_model
+    description: Vehicle model dimension. Grain make + model + model_year + ev_type_code.
+    columns:
+      - name: model_key
+        tests: [unique, not_null]
+
+  - name: dim_geography
+    description: Geography at postal code / census tract / legislative district. city_key rolls up to v_dim_city.
+    columns:
+      - name: geo_key
+        tests: [unique, not_null]
+      - name: city_key
+        tests: [not_null]
+
+  - name: dim_utility
+    description: Electric utility dimension.
+    columns:
+      - name: utility_key
+        tests: [unique, not_null]
+
+  - name: dim_snapshot
+    description: Monthly snapshot (publication) dimension.
+    columns:
+      - name: snapshot_date
+        tests: [unique, not_null]
+
+  - name: fact_ev_registration
+    description: Periodic snapshot fact, one row per vehicle per snapshot.
+    tests:
+      - unique_combination:
+          columns: [dol_vehicle_id, snapshot_date]
+    columns:
+      - name: model_key
+        tests:
+          - relationships: {to: ref('dim_model'), field: model_key}
+      - name: geo_key
+        tests:
+          - relationships: {to: ref('dim_geography'), field: geo_key}
+      - name: snapshot_date
+        tests:
+          - relationships: {to: ref('dim_snapshot'), field: snapshot_date}
+
+  - name: bridge_registration_utility
+    description: Vehicle x utility. served = distinct vehicles; allocated = SUM(allocation_weight).
+    columns:
+      - name: utility_key
+        tests:
+          - relationships: {to: ref('dim_utility'), field: utility_key}
+
+  - name: fact_agg_model_city
+    description: >
+      Aggregated fact by snapshot x model x city. vehicles is semi-additive over time:
+      sum across models/cities, never across snapshots. Averages = range_sum / range_known_cnt.
+    tests:
+      - unique_combination:
+          columns: [snapshot_date, model_key, city_key]
+    columns:
+      - name: model_key
+        tests:
+          - relationships: {to: ref('dim_model'), field: model_key}
+      - name: city_key
+        tests:
+          - relationships: {to: ref('v_dim_city'), field: city_key}
+
+  - name: v_dim_city
+    description: City rollup of dim_geography.
+    columns:
+      - name: city_key
+        tests: [unique, not_null]

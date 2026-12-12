@@ -1,0 +1,20 @@
+name: dbt_ev
+version: "1.0.0"
+config-version: 2
+profile: dbt_ev
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+
+models:
+  dbt_ev:
+    gold:
+      +schema: GOLD
+      +materialized: dynamic_table
+      +refresh_mode: INCREMENTAL
+      +target_lag: DOWNSTREAM
+      +snowflake_warehouse: COMPUTE_WH
+      +on_configuration_change: apply
+      views:
+        +materialized: view

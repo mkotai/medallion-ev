@@ -7,3 +7,8 @@
 # Local tooling caches
 .ruff_cache/
 __pycache__/
+
+# dbt build artifacts
+dbt_ev/target/
+dbt_ev/logs/
+dbt_ev/dbt_packages/

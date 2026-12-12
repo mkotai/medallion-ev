@@ -1,14 +1,16 @@
 -- =============================================================================
 -- tests/test_incremental_monthly_load.sql
 -- Proves a new monthly snapshot is processed incrementally end to end:
---   stage file -> SP_INGEST_SOCRATA (only new file) -> SILVER.EV_VEHICLE
+--   stage file -> SP_INGEST_SOCRATA (only new file) -> SILVER -> GOLD (dbt DTs)
 --   refresh_action = INCREMENTAL, inserting only the new snapshot's rows.
 -- Uses a synthetic "February 28, 2023" file derived from the real export
 -- (200 fewer rows, rowsUpdatedAt + 28 days) and cleans up afterwards.
 -- Role: EV_ENGINEER.
 -- Last run (2026-12-12): ingest loaded 21,983 rows / skipped original file;
---   refresh INCREMENTAL inserted=21,983 deleted=0 copied=0;
---   cleanup refresh INCREMENTAL deleted=21,983; final Silver = 22,183.
+--   all 11 Silver/Gold refreshes INCREMENTAL or NO_DATA (0 FULL):
+--   EV_VEHICLE +21,983, FACT_EV_REGISTRATION +21,983, FACT_AGG_MODEL_CITY +8,549,
+--   BRIDGE +40,493, DIM_SNAPSHOT +1, other dims +0; dbt test 21/21 PASS with 2 snapshots;
+--   cleanup INCREMENTAL; final Silver = Gold fact = 22,183.
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
@@ -48,21 +50,29 @@ OVERWRITE = TRUE;
 -- 2. Ingest: expect loaded = [test file], skipped = [original file]
 CALL EV_DEMO.BRONZE.SP_INGEST_SOCRATA('ev_population/');
 
--- 3. Refresh Silver: expect insertedRows = 21,983, deletedRows = 0
-ALTER DYNAMIC TABLE EV_DEMO.SILVER.EV_VEHICLE REFRESH;
+-- 3. Refresh the Gold leaves (upstream Silver DTs refresh first, DOWNSTREAM lag)
+SET t0 = CURRENT_TIMESTAMP();
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.FACT_EV_REGISTRATION REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.FACT_AGG_MODEL_CITY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.BRIDGE_REGISTRATION_UTILITY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_MODEL REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_GEOGRAPHY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_UTILITY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_SNAPSHOT REFRESH;
 
--- 4. Assert last refresh was INCREMENTAL and snapshots coexist
-SELECT refresh_start_time, refresh_action, refresh_trigger, state,
+-- 4. Assert every Silver/Gold refresh since t0 was INCREMENTAL (expect 0 FULL)
+SELECT qualified_name, refresh_action, state,
        statistics:numInsertedRows::INT AS inserted,
        statistics:numDeletedRows::INT  AS deleted,
        statistics:numCopiedRows::INT   AS copied
 FROM TABLE(EV_DEMO.INFORMATION_SCHEMA.DYNAMIC_TABLE_REFRESH_HISTORY(
-       NAME => 'EV_DEMO.SILVER.EV_VEHICLE'))
-ORDER BY refresh_start_time DESC
-LIMIT 1;
+       DATA_TIMESTAMP_START => $t0::TIMESTAMP_LTZ))
+WHERE qualified_name LIKE 'EV_DEMO.%'
+ORDER BY qualified_name, refresh_start_time;
 
-SELECT snapshot_date, COUNT(*) AS rows_
-FROM EV_DEMO.SILVER.EV_VEHICLE
+SELECT snapshot_date, COUNT(*) AS silver_rows,
+       (SELECT SUM(vehicles) FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY a WHERE a.snapshot_date = s.snapshot_date) AS gold_agg_vehicles
+FROM EV_DEMO.SILVER.EV_VEHICLE s
 GROUP BY 1
 ORDER BY 1;
 
@@ -73,4 +83,10 @@ WHERE load_id IN (SELECT load_id FROM EV_DEMO.BRONZE.EV_SOURCE_FILES
 DELETE FROM EV_DEMO.BRONZE.EV_SOURCE_FILES
 WHERE file_name = 'ev_population/' || $test_file;
 REMOVE @EV_DEMO.RAW.EV_LANDING/ev_population/TEST_ElectricVehiclePopulationData_2023-02-28.json;
-ALTER DYNAMIC TABLE EV_DEMO.SILVER.EV_VEHICLE REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.FACT_EV_REGISTRATION REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.FACT_AGG_MODEL_CITY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.BRIDGE_REGISTRATION_UTILITY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_MODEL REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_GEOGRAPHY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_UTILITY REFRESH;
+ALTER DYNAMIC TABLE EV_DEMO.GOLD.DIM_SNAPSHOT REFRESH;
