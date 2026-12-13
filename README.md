@@ -69,7 +69,7 @@ Run the scripts in order:
 | 11  | `sql/09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE` |
 | 12  | `dbt build --select v_fact_registration_sv` + `sql/10_semantic.sql` | `EV_ENGINEER` | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries) |
 | 13  | `sql/11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT` (tools: Cortex Analyst over the Semantic View, `data_to_chart`); `USAGE` to `EV_ANALYST` |
-| 14  | `ev_insights_app/` (Workspace **Run**) | `SYSADMIN` (inherits `EV_ENGINEER`) | Streamlit app: "Ask (AI)" chat + 5 dashboard tabs, live load/reset buttons (tab 1) |
+| 14  | `ev_insights_app/` (Workspace **Run**) | `SYSADMIN` (inherits `EV_ENGINEER`) | Streamlit app: "Ask (AI)" chat + 6 dashboard tabs (6 = Data quality), live load/reset buttons (tab 1) |
 
 All scripts are re-runnable: tables use `IF NOT EXISTS`, the ingestion
 procedure skips files already loaded, and Dynamic Tables use `CREATE OR ALTER`
@@ -120,6 +120,6 @@ Dynamic Tables with GEOGRAPHY columns are full-refresh only.
 | `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation        |
 | `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                    |
 | `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                |
-| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 6 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
+| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 7 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
 | `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 12 new questions (PT/EN, with traps) → runs the generated SQL and compares with a reference query on Gold |
 | `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, out-of-scope) |

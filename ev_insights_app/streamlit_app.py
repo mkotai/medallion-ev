@@ -212,6 +212,179 @@ def load_cost() -> pd.DataFrame:
     )
 
 
+# ---------- Data quality tab (6): evidence per PDF dimension ----------
+
+@st.cache_data(ttl="10m")
+def load_schema_files() -> pd.DataFrame:
+    # schema_hash = MD5 of business (fieldName, type) pairs, computed at ingestion
+    return conn.query(
+        """
+        WITH f AS (
+          SELECT snapshot_date, file_name, schema_hash, ARRAY_SIZE(columns_meta) AS columns_,
+                 LAG(schema_hash) OVER (ORDER BY snapshot_date) AS prev_hash
+          FROM EV_DEMO.BRONZE.EV_SOURCE_FILES)
+        SELECT snapshot_date, SPLIT_PART(file_name, '/', -1) AS file_name, columns_ AS source_columns, schema_hash,
+               CASE WHEN prev_hash IS NULL THEN 'BASELINE' WHEN prev_hash = schema_hash THEN 'SAME'
+                    ELSE 'CHANGED' END AS vs_previous_file
+        FROM f ORDER BY snapshot_date DESC
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_schema_diff() -> pd.DataFrame:
+    # Column-level diff: latest file vs the one before it (from columns_meta)
+    return conn.query(
+        """
+        WITH ranked AS (
+          SELECT load_id, ROW_NUMBER() OVER (ORDER BY snapshot_date DESC) AS rn FROM EV_DEMO.BRONZE.EV_SOURCE_FILES),
+        cols AS (
+          SELECT r.rn, c.value:fieldName::STRING AS field_name, c.value:dataTypeName::STRING AS data_type
+          FROM ranked r JOIN EV_DEMO.BRONZE.EV_SOURCE_FILES f ON f.load_id = r.load_id,
+               LATERAL FLATTEN(f.columns_meta) c
+          WHERE r.rn <= 2)
+        SELECT COALESCE(cur.field_name, prev.field_name) AS field_name,
+               prev.data_type AS previous_type, cur.data_type AS current_type,
+               CASE WHEN prev.field_name IS NULL THEN 'ADDED' WHEN cur.field_name IS NULL THEN 'REMOVED'
+                    WHEN prev.data_type <> cur.data_type THEN 'TYPE_CHANGED' ELSE 'SAME' END AS change
+        FROM (SELECT * FROM cols WHERE rn = 1) cur
+        FULL OUTER JOIN (SELECT * FROM cols WHERE rn = 2) prev ON cur.field_name = prev.field_name
+        ORDER BY IFF(change = 'SAME', 1, 0), field_name
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_expected_fields() -> pd.DataFrame:
+    # The 17 business fields read by SILVER.EV_VEHICLE (sql/03_silver.sql) vs the latest file
+    return conn.query(
+        """
+        WITH expected AS (
+          SELECT value::STRING AS field_name FROM TABLE(FLATTEN(ARRAY_CONSTRUCT(
+            'vin_1_10', 'county', 'city', 'state', 'zip_code', 'model_year', 'make', 'model', 'ev_type',
+            'cafv_type', 'electric_range', 'base_msrp', 'legislative_district', 'dol_vehicle_id',
+            'geocoded_column', 'electric_utility', '_2020_census_tract')))),
+        latest AS (
+          SELECT c.value:fieldName::STRING AS field_name, c.value:dataTypeName::STRING AS data_type
+          FROM (SELECT columns_meta FROM EV_DEMO.BRONZE.EV_SOURCE_FILES ORDER BY snapshot_date DESC LIMIT 1) f,
+               LATERAL FLATTEN(f.columns_meta) c)
+        SELECT e.field_name, l.data_type, IFF(l.field_name IS NULL, 'MISSING', 'PRESENT') AS status
+        FROM expected e LEFT JOIN latest l USING (field_name) ORDER BY status, e.field_name
+        """
+    )
+
+
+@st.cache_data(ttl="1h")
+def load_rules() -> pd.DataFrame:
+    return conn.query(
+        "SELECT rule_code, severity, dq_dimension, description FROM EV_DEMO.GOVERNANCE.DQ_RULES ORDER BY dq_dimension, severity, rule_code"
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_orphans() -> pd.DataFrame:
+    # Live referential-integrity check (dbt relationships tests only run at build time)
+    return conn.query(
+        """
+        SELECT 'FACT_EV_REGISTRATION' AS table_name, 'model_key -> DIM_MODEL' AS relationship,
+               COUNT(*) AS rows_checked, COUNT_IF(d.model_key IS NULL) AS orphans
+        FROM EV_DEMO.GOLD.FACT_EV_REGISTRATION f LEFT JOIN EV_DEMO.GOLD.DIM_MODEL d ON f.model_key = d.model_key
+        UNION ALL
+        SELECT 'FACT_EV_REGISTRATION', 'geo_key -> DIM_GEOGRAPHY', COUNT(*), COUNT_IF(d.geo_key IS NULL)
+        FROM EV_DEMO.GOLD.FACT_EV_REGISTRATION f LEFT JOIN EV_DEMO.GOLD.DIM_GEOGRAPHY d ON f.geo_key = d.geo_key
+        UNION ALL
+        SELECT 'FACT_EV_REGISTRATION', 'snapshot_date -> DIM_SNAPSHOT', COUNT(*), COUNT_IF(d.snapshot_date IS NULL)
+        FROM EV_DEMO.GOLD.FACT_EV_REGISTRATION f LEFT JOIN EV_DEMO.GOLD.DIM_SNAPSHOT d ON f.snapshot_date = d.snapshot_date
+        UNION ALL
+        SELECT 'BRIDGE_REGISTRATION_UTILITY', 'utility_key -> DIM_UTILITY', COUNT(*), COUNT_IF(d.utility_key IS NULL)
+        FROM EV_DEMO.GOLD.BRIDGE_REGISTRATION_UTILITY b LEFT JOIN EV_DEMO.GOLD.DIM_UTILITY d ON b.utility_key = d.utility_key
+        UNION ALL
+        SELECT 'FACT_AGG_MODEL_CITY', 'model_key -> DIM_MODEL', COUNT(*), COUNT_IF(d.model_key IS NULL)
+        FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY a LEFT JOIN EV_DEMO.GOLD.DIM_MODEL d ON a.model_key = d.model_key
+        UNION ALL
+        SELECT 'FACT_AGG_MODEL_CITY', 'city_key -> V_DIM_CITY', COUNT(*), COUNT_IF(d.city_key IS NULL)
+        FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY a LEFT JOIN EV_DEMO.GOLD.V_DIM_CITY d ON a.city_key = d.city_key
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_lineage() -> pd.DataFrame:
+    # Row trail per source file (load_id) through every layer
+    return conn.query(
+        """
+        WITH b AS (SELECT load_id, COUNT(*) AS bronze_rows FROM EV_DEMO.BRONZE.EV_SOURCE_ROWS GROUP BY 1),
+        s AS (SELECT load_id, COUNT(*) AS silver_rows FROM EV_DEMO.SILVER.EV_VEHICLE GROUP BY 1),
+        q AS (SELECT load_id, COUNT(DISTINCT row_num) AS flagged_rows,
+                     COUNT(DISTINCT IFF(excluded_from_silver, row_num, NULL)) AS excluded_rows
+              FROM EV_DEMO.SILVER.EV_QUARANTINE GROUP BY 1),
+        g AS (SELECT load_id, COUNT(*) AS gold_fact_rows FROM EV_DEMO.GOLD.FACT_EV_REGISTRATION GROUP BY 1)
+        SELECT f.snapshot_date, SPLIT_PART(f.file_name, '/', -1) AS file_name, f.load_id, f.file_rows,
+               b.bronze_rows, COALESCE(q.excluded_rows, 0) AS excluded_rows, s.silver_rows, g.gold_fact_rows,
+               COALESCE(q.flagged_rows, 0) AS flagged_rows,
+               f.file_rows = b.bronze_rows AND b.bronze_rows = s.silver_rows + COALESCE(q.excluded_rows, 0)
+                 AND s.silver_rows = g.gold_fact_rows AS lineage_ok,
+               CONVERT_TIMEZONE('America/Sao_Paulo', f.loaded_at)::TIMESTAMP_NTZ AS loaded_at_brt,
+               DATEDIFF(day, f.loaded_at, CURRENT_TIMESTAMP()) AS days_since_load
+        FROM EV_DEMO.BRONZE.EV_SOURCE_FILES f
+        LEFT JOIN b USING (load_id) LEFT JOIN s USING (load_id) LEFT JOIN q USING (load_id) LEFT JOIN g USING (load_id)
+        ORDER BY f.snapshot_date DESC
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_landing_events() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT CONVERT_TIMEZONE('America/Sao_Paulo', consumed_at)::TIMESTAMP_NTZ AS consumed_at_brt,
+               action, SPLIT_PART(relative_path, '/', -1) AS file_name, ROUND(size / 1e6, 1) AS size_mb,
+               graph_run_group_id
+        FROM EV_DEMO.OPS.LANDING_EVENTS ORDER BY consumed_at DESC LIMIT 10
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_alert_history() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT CONVERT_TIMEZONE('America/Sao_Paulo', scheduled_time)::TIMESTAMP_NTZ AS scheduled_brt,
+               state, sql_error_message
+        FROM TABLE(EV_DEMO.INFORMATION_SCHEMA.ALERT_HISTORY(
+          SCHEDULED_TIME_RANGE_START => DATEADD(day, -6, CURRENT_TIMESTAMP()), RESULT_LIMIT => 1000))
+        WHERE name = 'ALERT_EV_PIPELINE' AND state <> 'SCHEDULED'
+        ORDER BY scheduled_time DESC
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_issues() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT CONVERT_TIMEZONE('America/Sao_Paulo', detected_at)::TIMESTAMP_NTZ AS detected_brt,
+               source, object_name, detail
+        FROM EV_DEMO.OPS.V_PIPELINE_ISSUES ORDER BY detected_at DESC
+        """
+    )
+
+
+@st.cache_data(ttl="10m")
+def load_dq_history() -> pd.DataFrame:
+    # Every stored expectation measurement (V_DQ_RESULTS keeps only the latest)
+    return conn.query(
+        """
+        SELECT CONVERT_TIMEZONE('America/Sao_Paulo', measurement_time)::TIMESTAMP_NTZ AS measured_brt,
+               table_schema || '.' || table_name AS table_name, expectation_name, value,
+               IFF(expectation_violated, 'FAIL', 'PASS') AS status
+        FROM SNOWFLAKE.LOCAL.DATA_QUALITY_MONITORING_EXPECTATION_STATUS
+        WHERE table_database = 'EV_DEMO'
+        ORDER BY measurement_time DESC
+        """
+    )
+
+
 # ---------- Live demo controls (tab 1): March/2023 load and reset ----------
 # Writes go through owner's-rights procedures in sql/09_demo_controls.sql; the app only
 # issues the REMOVE of the landing file, which procedures cannot run.
@@ -431,12 +604,15 @@ with head_l:
         format_func=lambda d: d.strftime("%Y-%m"),
     )
 
-TAB_LABELS = ["Ask (AI)", "1. Monthly adoption", "2. BEV x PHEV by county", "3. Range", "4. Price", "5. Pipeline health"]
+TAB_LABELS = [
+    "Ask (AI)", "1. Monthly adoption", "2. BEV x PHEV by county", "3. Range", "4. Price",
+    "5. Pipeline health", "6. Data quality",
+]
 try:
     # Chat is the first tab, but the app opens on the dashboard
-    tab_ask, tab1, tab2, tab_range, tab_price, tab_health = st.tabs(TAB_LABELS, default=TAB_LABELS[1])
+    tab_ask, tab1, tab2, tab_range, tab_price, tab_health, tab_dq = st.tabs(TAB_LABELS, default=TAB_LABELS[1])
 except TypeError:  # older Streamlit without st.tabs(default=)
-    tab_ask, tab1, tab2, tab_range, tab_price, tab_health = st.tabs(TAB_LABELS)
+    tab_ask, tab1, tab2, tab_range, tab_price, tab_health, tab_dq = st.tabs(TAB_LABELS)
 
 # ---------- Tab Ask: chat with the Cortex Agent ----------
 with tab_ask:
@@ -531,15 +707,157 @@ with tab_health:
     pivot = modes.pivot_table(index="DYNAMIC_TABLE", columns="REFRESH_ACTION", values="REFRESHES", fill_value=0)
     st.dataframe(pivot, width="stretch")
     st.caption("FULL/REINITIALIZE only at creation; monthly loads must be INCREMENTAL or NO_DATA.")
-
-    st.subheader("Data quality")
-    dq_l, dq_r = st.columns(2)
-    with dq_l:
-        st.markdown("**DMF expectations (latest)**")
-        st.dataframe(dq, hide_index=True, width="stretch")
-    with dq_r:
-        st.markdown("**Quarantine by rule and snapshot**")
-        st.dataframe(load_quarantine(), hide_index=True, width="stretch")
+    st.caption("Data quality evidence (DMFs, quarantine, schema, lineage, alerts) is in tab 6.")
 
     st.subheader("Cost since EV_DEMO creation")
     st.dataframe(load_cost(), hide_index=True, width="stretch")
+
+# ---------- Tab 6: data quality (one section per PDF validation type) ----------
+with tab_dq:
+    with st.spinner("Loading data quality evidence..."):
+        dq = load_dq()
+        runs_dq = load_runs()
+        schema_files = load_schema_files()
+        expected = load_expected_fields()
+        orphans = load_orphans()
+        lineage = load_lineage()
+        alerts = load_alert_history()
+        history = load_dq_history()
+        quarantine = load_quarantine()
+
+    def exp_pass(*names: str) -> bool:
+        sel = dq[dq["EXPECTATION_NAME"].isin(names)]
+        return len(sel) == len(names) and bool((sel["STATUS"] == "PASS").all())
+
+    latest_schema = schema_files.iloc[0]["VS_PREVIOUS_FILE"] if len(schema_files) else "-"
+    missing_fields = int((expected["STATUS"] == "MISSING").sum())
+    critical_rows = int(quarantine.loc[quarantine["SEVERITY"] == "CRITICAL", "ROWS_FLAGGED"].sum())
+    last_run = runs_dq.iloc[0] if len(runs_dq) else None
+    total_orphans = int(orphans["ORPHANS"].sum())
+    days_since = int(lineage["DAYS_SINCE_LOAD"].min()) if len(lineage) else None
+    lineage_ok = bool(lineage["LINEAGE_OK"].all()) if len(lineage) else False
+    alerts_fired = int((alerts["STATE"] == "TRIGGERED").sum())
+    alert_errors = int(alerts["SQL_ERROR_MESSAGE"].notna().sum())
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("DMF expectations PASS", f"{int((dq['STATUS'] == 'PASS').sum())}/{len(dq)}")
+    k2.metric("Critical rows in quarantine", critical_rows)
+    k3.metric("Last run reconciled", "OK" if last_run is not None and bool(last_run["RECONCILIATION_OK"]) else "FAIL")
+    k4.metric("Schema vs previous file", latest_schema)
+
+    def flag(ok: bool) -> str:
+        return "OK" if ok else "ATTENTION"
+
+    st.subheader("Validation types (PDF, item 3) and live status")
+    st.dataframe(
+        pd.DataFrame(
+            [
+                ("Schema", "Fingerprint + column list per file (Bronze); 17 Silver fields checked",
+                 flag(latest_schema in ("SAME", "BASELINE") and missing_fields == 0)),
+                ("Completeness", "Quarantine rules *_MISSING / DOL_ID; DMF NULL_COUNT on keys and FKs",
+                 flag(exp_pass("NO_NULL_VEHICLE_ID", "NO_NULL_SNAPSHOT", "NO_NULL_MODEL_KEY", "NO_NULL_GEO_KEY"))),
+                ("Uniqueness", "Rule DUPLICATE_KEY; custom DMF on (dol_vehicle_id, snapshot_date); dbt unique",
+                 flag(exp_pass("UNIQUE_KEY"))),
+                ("Referential integrity", "Live orphan check below; DMF null FKs; dbt relationships",
+                 flag(total_orphans == 0)),
+                ("Business rules", "Quarantine rules (range, model year, EV type, VIN, CAFV); DMF no critical",
+                 flag(exp_pass("NO_CRITICAL"))),
+                ("Freshness", "DMF FRESHNESS on Bronze loaded_at <= 35 days (daily CRON)",
+                 flag(exp_pass("MONTHLY_LOAD"))),
+                ("Row count reconciliation", "Finalizer per DAG run; DMF aggregate - fact = 0",
+                 flag(last_run is not None and bool(last_run["RECONCILIATION_OK"]) and exp_pass("AGG_RECONCILES"))),
+                ("Lineage / auditability", "load_id trail file -> Bronze -> Silver -> quarantine -> Gold; run logs",
+                 flag(lineage_ok)),
+                ("Alerting", "Serverless hourly alert ALERT_EV_PIPELINE -> e-mail", flag(alert_errors == 0)),
+                ("DQ metrics tracking", "DMF measurement history (SNOWFLAKE.LOCAL)", flag(len(history) > 0)),
+            ],
+            columns=["Validation type", "Mechanism", "Status"],
+        ),
+        hide_index=True, width="stretch",
+    )
+
+    st.subheader("1. Schema")
+    st.markdown("**Fingerprint per file** (MD5 of the business fields and their types, recorded at ingestion)")
+    st.dataframe(schema_files, hide_index=True, width="stretch")
+    sc_l, sc_r = st.columns(2)
+    with sc_l:
+        st.markdown("**Column diff: latest file vs previous**")
+        st.dataframe(load_schema_diff(), hide_index=True, width="stretch", height=300)
+    with sc_r:
+        st.markdown("**Fields read by the Silver, present in the latest file**")
+        st.dataframe(expected, hide_index=True, width="stretch", height=300)
+    st.warning(
+        "Schema changes are shown here but not yet detected automatically: no alert fires on a new "
+        "fingerprint. Schema change management (gap I2) will be added to this section.",
+        icon=":material/warning:",
+    )
+
+    st.subheader("2. Completeness, uniqueness and business rules")
+    st.caption(
+        "Rules are data (GOVERNANCE.DQ_RULES). CRITICAL rows are kept out of the Silver; WARNING rows stay in "
+        "with a flag. Electric range rule is >= 0, not > 0: 0 means 'not researched' (dataset note 4)."
+    )
+    ru_l, ru_r = st.columns(2)
+    with ru_l:
+        st.markdown("**Rule catalog**")
+        st.dataframe(load_rules(), hide_index=True, width="stretch")
+    with ru_r:
+        st.markdown("**Quarantine by rule and snapshot**")
+        st.dataframe(quarantine, hide_index=True, width="stretch")
+
+    st.subheader("3. Referential integrity (live orphan check)")
+    st.dataframe(orphans, hide_index=True, width="stretch")
+
+    st.subheader("4. Freshness")
+    f1, f2 = st.columns(2)
+    f1.metric("Days since last load", days_since if days_since is not None else "-")
+    fresh = dq[dq["EXPECTATION_NAME"] == "MONTHLY_LOAD"]
+    f2.metric("DMF FRESHNESS (limit 35 days)", fresh.iloc[0]["STATUS"] if len(fresh) else "-")
+
+    st.subheader("5. Row count reconciliation (Bronze = Silver + excluded = Gold fact = aggregate)")
+    recon = numeric(
+        runs_dq[["STARTED_AT_BRT", "BRONZE_ROWS", "SILVER_ROWS", "GOLD_FACT_ROWS", "GOLD_AGG_VEHICLES"]].dropna(),
+        ["BRONZE_ROWS", "SILVER_ROWS", "GOLD_FACT_ROWS", "GOLD_AGG_VEHICLES"],
+    )
+    st.line_chart(recon, x="STARTED_AT_BRT", height=220)
+    st.dataframe(
+        runs_dq[["STARTED_AT_BRT", "STATUS", "BRONZE_ROWS", "EXCLUDED_ROWS", "SILVER_ROWS", "GOLD_FACT_ROWS",
+                 "GOLD_AGG_VEHICLES", "RECONCILIATION_OK", "FAILED_TASKS"]],
+        hide_index=True, width="stretch",
+    )
+    st.caption("FAILED runs are test incidents kept on purpose: the finalizer caught the mismatch and raised.")
+
+    st.subheader("6. Lineage and auditability (row trail per source file)")
+    st.dataframe(lineage, hide_index=True, width="stretch")
+    st.markdown("**Landing events (stage stream, consumed by the DAG or the demo reset)**")
+    st.dataframe(load_landing_events(), hide_index=True, width="stretch")
+
+    st.subheader("7. Alerting")
+    a1, a2 = st.columns(2)
+    a1.metric("Alert runs (6 days)", len(alerts))
+    a2.metric("Triggered (e-mail sent)", alerts_fired)
+    al_l, al_r = st.columns(2)
+    with al_l:
+        st.markdown("**ALERT_EV_PIPELINE history**")
+        st.dataframe(alerts, hide_index=True, width="stretch")
+    with al_r:
+        st.markdown("**Issues the alert watches (OPS.V_PIPELINE_ISSUES)**")
+        st.dataframe(load_issues(), hide_index=True, width="stretch")
+
+    st.subheader("8. Data quality metrics tracking")
+    st.markdown("**Latest measurement per expectation**")
+    st.dataframe(dq, hide_index=True, width="stretch")
+    if len(history):
+        trend = history.assign(MEASURED_HOUR=history["MEASURED_BRT"].dt.floor("h"))
+        trend = trend.groupby(["MEASURED_HOUR", "STATUS"], as_index=False).size()
+        st.markdown("**Measurements per hour, PASS vs FAIL**")
+        st.bar_chart(trend, x="MEASURED_HOUR", y="size", color="STATUS", height=220)
+        st.markdown("**Failed measurements (history)**")
+        st.dataframe(history[history["STATUS"] == "FAIL"], hide_index=True, width="stretch")
+
+    st.info(
+        "Not in this tab: dbt test results (not stored in Snowflake; see the dbt build log); "
+        "the alert e-mail itself (inbox); the Snowsight lineage graph (not embeddable); "
+        "the negative fixture test (documented in the journal; its FAIL measurements appear above).",
+        icon=":material/info:",
+    )
