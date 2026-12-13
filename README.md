@@ -7,7 +7,8 @@ Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 > Status: Part 1 (medallion, orchestration, DQ, alerts, cost, Iceberg, sharing,
 > Streamlit) and Part 2 (Semantic View, Cortex Agent, chat) implemented and
 > tested. Open items are tracked in `docs/requirements_validation.md`
-> (data-flow diagram, CI/CD, Openflow bonus, DEV/PROD).
+> (active: Openflow bonus, DEV/PROD; documentation phase: data-flow diagram,
+> architecture, CI/CD).
 
 ## Architecture at a glance
 

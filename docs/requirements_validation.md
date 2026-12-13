@@ -11,13 +11,13 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 
 | # | Requisito (PDF) | Evidência | Status |
 |---|---|---|---|
-| 1 | Analisar o JSON e descrever os campos extraídos | Profiling e decisões no journal 12/12 (17 campos de negócio, 11 colunas Socrata excluídas e por quê, `electric_range = 0`, MSRP 97% zero). Comentários em 26/37 colunas de `SILVER.EV_VEHICLE` | **Doc**: dicionário consolidado (campo → tipo → uso no insight). Implementação: `COMMENT` nas colunas da Gold (0/14 na fato) fica como gap I6 |
+| 1 | Analisar o JSON e descrever os campos extraídos | Profiling e decisões no journal 12/12 (17 campos de negócio, 11 colunas Socrata excluídas e por quê, `electric_range = 0`, MSRP 97% zero). Comentários em 26/37 colunas de `SILVER.EV_VEHICLE` | **Doc**: dicionário consolidado (campo → tipo → uso no insight). Implementação: `COMMENT` nas colunas da Gold (0/14 na fato) = gap I6, **ignorado** (decisão do usuário) |
 | 2.1 | Bronze: ingerir e guardar o dado bruto | `sql/02_bronze.sql`, `BRONZE.EV_SOURCE_FILES` / `EV_SOURCE_ROWS`, procedure Snowpark idempotente por arquivo | OK (trade-off documentado: "raw para os campos de negócio") |
 | 2.2 | Silver: limpar, parsear, validar, deduplicar | `sql/03_silver.sql`, Dynamic Iceberg Tables INCREMENTAL, `EV_QUARANTINE`, 11 regras em `GOVERNANCE.DQ_RULES` (incluindo `DUPLICATE_KEY`) | OK |
 | 2.3 | Gold: agregados, dimensões, fatos | `dbt_ev/`: 4 dimensões, fato, bridge, fato agregada (DT incremental) + views | OK |
 | 2.4 | Recursos adequados: Snowpark, dbt, DT, Iceberg | Snowpark (ingestão), dbt (Gold), DT (Silver/Gold), Iceberg (Silver no GCS), com justificativa no journal | OK |
-| 2.5 | **Bônus:** Openflow (Postgres, CDC, fluxo visual) | — | **Pendente**: depende de um Postgres acessível; trade-offs já discutidos na comparação de orquestração |
-| 3.1 | DQ: schema | `schema_hash` e dicionário de colunas gravados por arquivo em `EV_SOURCE_FILES`; parser posicional por `fieldName` | **Parcial**: o hash é gravado, mas **não é comparado** com o arquivo anterior; um schema novo não gera alerta nem bloqueia |
+| 2.5 | **Bônus:** Openflow (Postgres, CDC, fluxo visual) | — | **Pendente (ativa, I3)**: depende de um Postgres acessível; trade-offs já discutidos na comparação de orquestração |
+| 3.1 | DQ: schema | `schema_hash` e dicionário de colunas gravados por arquivo em `EV_SOURCE_FILES`; parser posicional por `fieldName` | **Parcial, a confirmar (I2)**: a aba "6. Data quality" mostra o diff de colunas, mas um schema novo não gera alerta. O usuário informou que implantou a checagem; não havia evidência no repositório nem na conta em 13/12 |
 | 3.2 | Completeness | Regras `*_MISSING`, DMFs de nulos (Silver e Gold), testes dbt `not_null` | OK |
 | 3.3 | Uniqueness | `DUPLICATE_KEY` na quarentena, DMF de duplicados, dbt `unique` / `unique_combination` | OK |
 | 3.4 | Integridade referencial | dbt `relationships` (fato → dimensões), DMF de nulos nas FKs | OK |
@@ -26,14 +26,14 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 | 3.7 | Reconciliação Bronze / Silver / Gold | Finalizer `T_FINALIZE` → `OPS.PIPELINE_RUNS`, DMF agregada − fato, teste dbt de reconciliação | OK |
 | 3.8 | Lineage / auditabilidade | `load_id` e arquivo de origem até a fato; `PIPELINE_RUNS`, `LANDING_EVENTS`, `DEMO_ACTIONS`; grafo de DTs | OK (lineage nativo do Snowsight não demonstrado; pode entrar na demo) |
 | 3.9 | Notificação de problemas de DQ | `OPS.ALERT_EV_PIPELINE` (serverless, 60 min, e-mail) testado com fixture negativo | OK |
-| 3.10 | Acompanhar métricas de DQ | `OPS.V_DQ_RESULTS`, aba "Pipeline health" do app | OK |
+| 3.10 | Acompanhar métricas de DQ | `OPS.V_DQ_RESULTS` e histórico de medições na aba "6. Data quality" do app | OK |
 | 4 | Orquestração com schedule, dependências e erros | Task DAG por evento (`sql/04`), finalizer, retry, `NO_OVERLAP`, suspensão após falhas; comparação com 6 alternativas | OK |
 | 5.1 | Engine externo lê os dados | Silver Iceberg no GCS; **usuário confirmou a leitura pelo BigQuery** | OK (evidência é o relato do usuário; sem script nem print versionado) |
 | 5.2 | Discutir benefícios do formato aberto | Journal 12/12, "Open table format" (por que Silver e não Gold, custo cross-cloud, Fail-safe) | **Doc**: trade-offs registrados; falta o texto de benefícios para lakehouse (sem lock-in, um storage para vários engines, snapshots Iceberg, governança Horizon) |
 | 5.3 | Qual camada fica em formato aberto | Silver (decisão do usuário, justificada) | OK |
-| 6.1 | Compartilhar a Gold com outras contas, na org e fora dela | Listing privado com auto-fulfillment cross-region para DW49088 (fora da org), **consumo confirmado**; V2 em DRAFT para a demo | **Parcial**: "within" a organização não foi demonstrado (só uma conta na org; documentado como alternativa) |
+| 6.1 | Compartilhar a Gold com outras contas, na org e fora dela | Listing privado com auto-fulfillment cross-region para DW49088 (fora da org), **consumo confirmado**; V2 em DRAFT para a demo | **Parcial, a confirmar (I7)**: o usuário informou que fez o compartilhamento dentro da org (contas ACME e AUTO_DATA_UNLIMITED); em 13/12 o listing e os shares de `vob46795` apontavam só para DW49088 |
 | 6.2 | Discussão: métodos de sharing e quando usar | Tabela de alternativas na seção "Compartilhamento" | OK |
-| 6.3 | Discussão: governança e controle de acesso no dado compartilhado | `resharing: false`, `SUB_DATABASE`, secure views sugeridas | **Parcial**: a tag `PII` existe, mas **não há masking nem row access policy**; o schema `SHARE_VIEWS` está vazio; o share expõe `dol_vehicle_id` e `vin_1_10` |
+| 6.3 | Discussão: governança e controle de acesso no dado compartilhado | `resharing: false`, `SUB_DATABASE`, secure views sugeridas | **Parcial, aceito (I1 ignorado, decisão do usuário)**: sem masking nem row access policy; o share expõe `dol_vehicle_id` e `vin_1_10`; o tema fica na discussão (secure views, policies, `resharing: false`) |
 | 7 | 2–4 insights em Streamlit ou Notebook | `ev_insights_app/`: adoção mensal, BEV × PHEV por condado, autonomia, preço; teste `AppTest` | OK |
 
 ### Parte 2: semântica e IA
@@ -57,24 +57,26 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 | 9.3 | Abordagem de orquestração | Journal 13/12, seção de comparação | OK |
 | 9.4 | Considerações de CI/CD | Só uma menção (PAT para GitHub Actions, Git repository clone) | **Doc** (o PDF pede *considerações*; um workflow real é opcional, gap I4) |
 | 9.5 | Repositório GitHub com todo o código | `mkotai/medallion-ev`; **arquivos das etapas 6–8 ainda sem commit** | **Parcial** (ação do usuário) |
-| 9.6 | Testes e lint | 3 testes SQL, dbt (24 asserts no `schema.yml` + 3 singulares), 3 testes Python | **Parcial**: o `sqlfluff` está configurado, mas **nunca foi executado**; os testes rodam à mão, não em CI |
-| 9.7 | Consciência de custo (compute, storage, transfer, sharing) | `OPS.V_COST_*` (inclusive a nova `V_COST_CORTEX_AI`), resource monitor, análise Iceberg cross-cloud | **Parcial**: o custo da replicação do listing em us-east-2 ainda não foi medido (`REPLICATION_USAGE_HISTORY` / `LISTING_AUTO_FULFILLMENT_*`) |
+| 9.6 | Testes e lint | 3 testes SQL, dbt (24 asserts no `schema.yml` + 3 singulares), 3 testes Python | **Parcial, aceito (I4 ignorado)**: o `sqlfluff` está configurado, mas não foi executado; os testes rodam à mão |
+| 9.7 | Consciência de custo (compute, storage, transfer, sharing) | `OPS.V_COST_*` (inclusive a nova `V_COST_CORTEX_AI`), resource monitor, análise Iceberg cross-cloud | **Parcial, aceito (I5 ignorado)**: o custo da replicação do listing em us-east-2 não foi medido |
 | 9.8 | Adoção do Cortex Code | Journals com prompt → ação → resultado, `V_COST_CORTEX_CODE` | OK |
 | 9.9 | Slides (10 min: caso, arquitetura, trade-offs, valor vs Spark/Lakehouse) | — | **Doc** (apresentação; inclui a narrativa "valor vs Spark/Lakehouse") |
-| 9.10 | Ambientes (boa prática de operacionalização) | Decisão adiada: DEV/PROD avaliado no fim (opção A+B documentada em 12/12) | **Pendente** |
+| 9.10 | Ambientes (boa prática de operacionalização) | Opção A+B documentada em 12/12 | **Pendente (ativa, I8)** |
 
 ## 2. Gaps de implementação
 
-| # | Gap | Requisito | Proposta |
+Decisão do usuário (13/12) sobre cada gap:
+
+| # | Gap | Requisito | Decisão |
 |---|---|---|---|
-| I1 | Governança no dado compartilhado: nenhuma masking ou row access policy aplicada; tag `PII` sem uso; `SHARE_VIEWS` vazio; o share expõe `dol_vehicle_id` e `vin_1_10` | 6.3 | Masking em `vin_1_10` e `dol_vehicle_id` (visível só para `EV_ENGINEER`) e/ou secure views em `SHARE_VIEWS` no listing V2 |
-| I2 | Checagem de schema drift: o `schema_hash` é gravado, mas não é comparado | 3.1 | Comparar com o arquivo anterior na ingestão e expor em `OPS.V_PIPELINE_ISSUES`, para entrar no alerta |
-| I3 | Openflow (bônus) | 2.5 | Postgres com tabelas mestre → Bronze por CDC |
-| I4 | Lint (`sqlfluff`) nunca executado; testes só rodam à mão | 9.6 | Rodar o lint e corrigir; opcionalmente, workflow GitHub Actions com lint + `dbt build` + testes |
-| I5 | Custo da replicação do listing não medido | 9.7 | Consultar o histórico de replicação / auto-fulfillment e incluir em `V_COST_SUMMARY` |
-| I6 | `COMMENT` nas colunas da Gold (0/14 na fato) | 1, 8.1 | `persist_docs` no dbt com as descrições do `schema.yml`; melhora o listing e a Semantic View |
-| I7 | Compartilhamento dentro da organização não demonstrado | 6.1 | Depende de uma 2ª conta na org; se não houver, fica só na discussão |
-| I8 | DEV/PROD | 9.10 | Decisão adiada pelo usuário (opção A+B do journal 12/12) |
+| I1 | Governança no share (masking / secure views; o share expõe `dol_vehicle_id` e `vin_1_10`) | 6.3 | **Ignorar**: fica só na discussão |
+| I2 | Checagem de mudança de schema (`schema_hash` não comparado) | 3.1 | **Informado pelo usuário como implantado; evidência a confirmar** (não encontrada no repositório nem na conta em 13/12). Quando confirmado, entra na seção Schema da aba "6. Data quality" |
+| I3 | Openflow (bônus) | 2.5 | **Pendência ativa** |
+| I4 | Lint (`sqlfluff`) e testes automatizados | 9.6 | **Ignorar** |
+| I5 | Custo da replicação do listing | 9.7 | **Ignorar** |
+| I6 | `COMMENT` nas colunas da Gold | 1, 8.1 | **Ignorar** |
+| I7 | Compartilhamento dentro da organização | 6.1 | **Informado pelo usuário como feito; evidência a confirmar** (o listing e os shares de `vob46795` ainda apontam só para DW49088 em 13/12) |
+| I8 | DEV/PROD | 9.10 | **Pendência ativa** |
 
 **Itens de documentação (próxima fase, não são gaps):** diagrama de fluxo de dados; documento de arquitetura com escolhas e alternativas; considerações de CI/CD; dicionário de dados; benefícios do formato aberto; slides com o valor vs Spark/Lakehouse. O conteúdo de base já está nos journals de 12/12 e 13/12.
 
