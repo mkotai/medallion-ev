@@ -161,4 +161,38 @@ SELECT 'STORAGE', layer || IFF(external_iceberg, ' (Iceberg, GCS)', ''), NULL, S
 FROM EV_DEMO.OPS.V_STORAGE_BY_LAYER
 GROUP BY 1, 2;
 
+-- -----------------------------------------------------------------------------
+-- 8. Cortex AI detail (Part 2): agent EV_ASSISTANT and Cortex Analyst.
+--    The total is already in V_COST_DAILY as AI_SERVICES; this splits it.
+--    CORTEX_ANALYST_USAGE_HISTORY has no object column: account level, last 30 days.
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW EV_DEMO.OPS.V_COST_CORTEX_AI
+COMMENT = 'Daily credits/USD for Cortex Agent (EV_DEMO agents) and Cortex Analyst (account level).'
+AS
+SELECT
+  DATE_TRUNC('day', a.start_time)::DATE AS usage_date,
+  'CORTEX_AGENT ' || a.agent_schema_name || '.' || a.agent_name AS item,
+  COUNT(DISTINCT a.request_id) AS requests,
+  SUM(a.tokens) AS tokens,
+  ROUND(SUM(COALESCE(a.token_credits, 0)), 4) AS credits,
+  ROUND(SUM(COALESCE(a.token_credits, 0)) * MAX(p.value), 2) AS usd
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY a
+CROSS JOIN (SELECT value FROM EV_DEMO.OPS.COST_PARAMS WHERE param = 'CREDIT_PRICE_USD') p
+WHERE a.agent_database_name = 'EV_DEMO'
+GROUP BY 1, 2
+UNION ALL
+SELECT
+  DATE_TRUNC('day', c.start_time)::DATE,
+  'CORTEX_ANALYST',
+  SUM(c.request_count),
+  NULL,
+  ROUND(SUM(c.credits), 4),
+  ROUND(SUM(c.credits) * MAX(p.value), 2)
+FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_ANALYST_USAGE_HISTORY c
+CROSS JOIN (SELECT value FROM EV_DEMO.OPS.COST_PARAMS WHERE param = 'CREDIT_PRICE_USD') p
+WHERE c.start_time >= DATEADD('day', -30, CURRENT_DATE())
+GROUP BY 1, 2;
+
 SELECT * FROM EV_DEMO.OPS.V_COST_SUMMARY ORDER BY kind, usd DESC NULLS LAST, amount DESC;
+SELECT item, SUM(requests) AS requests, SUM(credits) AS credits, SUM(usd) AS usd
+FROM EV_DEMO.OPS.V_COST_CORTEX_AI GROUP BY 1 ORDER BY usd DESC;

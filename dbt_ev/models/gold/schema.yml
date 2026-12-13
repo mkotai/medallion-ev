@@ -65,6 +65,13 @@ models:
         tests:
           - relationships: {to: ref('v_dim_city'), field: city_key}
 
+  - name: v_fact_registration_sv
+    description: >-
+      Semantic View base. fact_ev_registration grain (vehicle x snapshot) plus utility_names,
+      the vehicle's electric utilities as text, used only as a filter (no bridge join in the SV).
+    tests:
+      - unique_combination:
+          columns: [dol_vehicle_id, snapshot_date]
   - name: v_dim_city
     description: City rollup of dim_geography.
     columns:

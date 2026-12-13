@@ -4,11 +4,10 @@ Medallion pipeline (Bronze / Silver / Gold) on Snowflake for the Washington
 State **Electric Vehicle Population** dataset (Socrata JSON export), built with
 Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 
-> Status: Bronze, Silver (incremental, Iceberg on GCS) and Gold (dbt, incremental
-> Dynamic Tables) complete. Orchestration, sharing, semantic model and apps are
-> in progress. Full architecture documentation (diagram, alternatives, CI/CD)
-> will be added in `docs/`. Pending decision: DEV/PROD separation (evaluated at
-> the end).
+> Status: Part 1 (medallion, orchestration, DQ, alerts, cost, Iceberg, sharing,
+> Streamlit) and Part 2 (Semantic View, Cortex Agent, chat) implemented and
+> tested. Open items are tracked in `docs/requirements_validation.md`
+> (data-flow diagram, CI/CD, Openflow bonus, DEV/PROD).
 
 ## Architecture at a glance
 
@@ -65,10 +64,12 @@ Run the scripts in order:
 | 6   | `sql/04_orchestration.sql`       | `EV_ENGINEER`                  | Upload event (stage AUTO_REFRESH + stream) and Task DAG with finalizer         |
 | 7   | `sql/05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS` |
 | 8   | `sql/06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`       |
-| 9   | `sql/07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, transfer, storage)|
+| 9   | `sql/07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, Cortex AI, transfer, storage)|
 | 10  | `sql/08_share.sql`               | `ACCOUNTADMIN`                 | Gold share + private listing with cross-region auto-fulfillment (DW49088)      |
 | 11  | `sql/09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE` |
-| 12  | `ev_insights_app/` (Workspace **Run**) | `SYSADMIN` (inherits `EV_ENGINEER`) | Streamlit app: 5 tabs + live load/reset buttons (tab 1)     |
+| 12  | `dbt build --select v_fact_registration_sv` + `sql/10_semantic.sql` | `EV_ENGINEER` | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries) |
+| 13  | `sql/11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT` (tools: Cortex Analyst over the Semantic View, `data_to_chart`); `USAGE` to `EV_ANALYST` |
+| 14  | `ev_insights_app/` (Workspace **Run**) | `SYSADMIN` (inherits `EV_ENGINEER`) | Streamlit app: "Ask (AI)" chat + 5 dashboard tabs, live load/reset buttons (tab 1) |
 
 All scripts are re-runnable: tables use `IF NOT EXISTS`, the ingestion
 procedure skips files already loaded, and Dynamic Tables use `CREATE OR ALTER`
@@ -88,6 +89,23 @@ Live demo (app tab 1): **Load March 2023** calls `OPS.SP_DEMO_LOAD_MARCH()` (cop
 root task, deletes snapshot 2023-03-31 from Bronze, incremental refresh of the leaves,
 reconciliation, back to Jan + Feb). Every action is logged in `OPS.DEMO_ACTIONS`.
 
+Conversational analytics (Part 2):
+
+```
+business user ─► Streamlit "Ask (AI)" tab ─► SNOWFLAKE.CORTEX.DATA_AGENT_RUN (full history = multi-turn)
+                                              │
+                    Cortex Agent SEMANTIC.EV_ASSISTANT (response rules: language, month, caveats)
+                      ├─ EV_Analyst  = Cortex Analyst over SEMANTIC.EV_REGISTRATIONS_SV
+                      │                (semi-additive metrics, SQL rules, 15 verified queries)
+                      │                └─► GOLD.V_FACT_REGISTRATION_SV + DIM_MODEL / DIM_GEOGRAPHY / DIM_SNAPSHOT
+                      └─ data_to_chart (Vega-Lite from the Analyst result)
+answer = text + chart + table + generated SQL (verified query flag) + follow-up suggestions
+```
+
+`EV_ANALYST` needs only `USAGE` on the agent and `SELECT` on the Semantic View.
+AI cost per product: `OPS.V_COST_CORTEX_AI`. Extension options (more tools, CRM/ERP,
+threads/MCP) are discussed in `docs/cortex_code_journey/2026-12-13.md`.
+
 Gold notes: keys are deterministic MD5 hashes; `FACT_AGG_MODEL_CITY.vehicles`
 is semi-additive over time (sum across models/cities, never across snapshots);
 averages = `*_sum / *_cnt`. GEOGRAPHY is exposed in `V_GEOGRAPHY_POINT` because
@@ -102,4 +120,6 @@ Dynamic Tables with GEOGRAPHY columns are full-refresh only.
 | `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation        |
 | `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                    |
 | `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                |
-| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 5 tabs × every snapshot, no exceptions; `--cycle` clicks Load → waits for the DAG → Reset |
+| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 6 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
+| `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 12 new questions (PT/EN, with traps) → runs the generated SQL and compares with a reference query on Gold |
+| `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, out-of-scope) |

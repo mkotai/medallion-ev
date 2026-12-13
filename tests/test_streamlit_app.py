@@ -39,7 +39,7 @@ def check(at: AppTest, label: str) -> bool:
           f"warnings={len(at.warning)} errors={len(errors)}")
     for e in errors:
         print("   ERROR:", str(e)[:500])
-    return not errors and len(tabs) == 5
+    return not errors and len(tabs) == 6
 
 
 def keys(at: AppTest) -> set:
@@ -71,9 +71,27 @@ def demo_cycle() -> bool:
     return ok and "confirm_load" in keys(at) and check(at, "after reset")
 
 
+def chat_conversation() -> bool:
+    # Two turns through the Ask tab: the follow-up only makes sense with the first turn's context
+    at = new_app().run()
+    ok = len(at.button) > 0 and any(b.key and b.key.startswith("onboarding_") for b in at.button)
+    print(f"[chat] onboarding buttons shown: {ok}")
+    at.chat_input(key="ask_input").set_value("How many EVs are registered in King county?").run(timeout=240)
+    first = at.session_state["chat"][-1]
+    at.chat_input(key="ask_input").set_value("And in Snohomish?").run(timeout=240)
+    second = at.session_state["chat"][-1]
+    for label, msg, expected in (("turn 1", first, "11,752"), ("turn 2 (follow-up)", second, "2,422")):
+        has = expected in msg["text"] or expected.replace(",", ".") in msg["text"]
+        print(f"[chat] {label}: number={has} table={msg.get('table') is not None} "
+              f"chart={msg.get('chart') is not None} sql={bool(msg.get('sql'))} | {msg['text'][:120]!r}")
+        ok &= has and bool(msg.get("sql"))
+    return ok and check(at, "after chat")
+
+
 def main() -> int:
     at = new_app().run()
     ok = check(at, "initial")
+    ok &= chat_conversation()
     snaps = at.selectbox[0].options if at.selectbox else []
     for s in snaps:
         at.selectbox[0].select(s).run()
