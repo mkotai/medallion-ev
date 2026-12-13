@@ -62,15 +62,22 @@ Run the scripts in order:
 | 3   | `sql/02_bronze.sql`              | `EV_ENGINEER`                  | Stage, file format, Bronze tables, Snowpark ingestion procedure and first load |
 | 4   | `sql/03_silver.sql`              | `EV_ENGINEER`                  | Silver Dynamic Iceberg Tables, DQ rules catalog and quarantine                 |
 | 5   | `dbt build --project-dir dbt_ev` | `EV_ENGINEER` (profile)        | Gold star schema + aggregated fact as incremental Dynamic Tables, 21 tests     |
+| 6   | `sql/04_orchestration.sql`       | `EV_ENGINEER`                  | Upload event (stage AUTO_REFRESH + stream) and Task DAG with finalizer         |
+| 7   | `sql/05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS` |
+| 8   | `sql/06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`       |
+| 9   | `sql/07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, transfer, storage)|
 
 All scripts are re-runnable: tables use `IF NOT EXISTS`, the ingestion
 procedure skips files already loaded, and Dynamic Tables use `CREATE OR ALTER`
 (no reinitialization when the definition is unchanged).
 
-Monthly load: put the new export under `@EV_DEMO.RAW.EV_LANDING/ev_population/`
-and run `CALL EV_DEMO.BRONZE.SP_INGEST_SOCRATA('ev_population/');`. Silver and Gold
-refresh incrementally when their consumers request it (`TARGET_LAG = DOWNSTREAM`;
-scheduling of the Gold leaves comes with the orchestration step).
+Monthly load: put the new export under `@EV_DEMO.RAW.EV_LANDING/ev_population/`.
+The upload event reaches `RAW.EV_LANDING_FILES_STREAM` in ~1–2.5 min and triggers
+the Task DAG `OPS.T_INGEST` → `T_REFRESH_SILVER` / `T_REFRESH_GOLD` →
+finalizer `T_FINALIZE` (reconciliation, one row per run in `OPS.PIPELINE_RUNS`).
+To process pending files immediately: `EXECUTE TASK EV_DEMO.OPS.T_INGEST AWAIT;`
+(skipped when nothing is pending). Silver and Gold Dynamic Tables keep
+`TARGET_LAG = DOWNSTREAM`; the DAG refreshes the leaves.
 
 Gold notes: keys are deterministic MD5 hashes; `FACT_AGG_MODEL_CITY.vehicles`
 is semi-additive over time (sum across models/cities, never across snapshots);
