@@ -66,6 +66,9 @@ Run the scripts in order:
 | 7   | `sql/05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS` |
 | 8   | `sql/06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`       |
 | 9   | `sql/07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, transfer, storage)|
+| 10  | `sql/08_share.sql`               | `ACCOUNTADMIN`                 | Gold share + private listing with cross-region auto-fulfillment (DW49088)      |
+| 11  | `sql/09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE` |
+| 12  | `ev_insights_app/` (Workspace **Run**) | `SYSADMIN` (inherits `EV_ENGINEER`) | Streamlit app: 5 tabs + live load/reset buttons (tab 1)     |
 
 All scripts are re-runnable: tables use `IF NOT EXISTS`, the ingestion
 procedure skips files already loaded, and Dynamic Tables use `CREATE OR ALTER`
@@ -78,6 +81,12 @@ finalizer `T_FINALIZE` (reconciliation, one row per run in `OPS.PIPELINE_RUNS`).
 To process pending files immediately: `EXECUTE TASK EV_DEMO.OPS.T_INGEST AWAIT;`
 (skipped when nothing is pending). Silver and Gold Dynamic Tables keep
 `TARGET_LAG = DOWNSTREAM`; the DAG refreshes the leaves.
+
+Live demo (app tab 1): **Load March 2023** calls `OPS.SP_DEMO_LOAD_MARCH()` (copy from
+`RAW.EV_DEMO_STAGING` + directory refresh + `EXECUTE TASK`, ~30–60 s end to end);
+**Reset** removes the landing file and calls `OPS.SP_DEMO_RESET_MARCH()` (pauses the
+root task, deletes snapshot 2023-03-31 from Bronze, incremental refresh of the leaves,
+reconciliation, back to Jan + Feb). Every action is logged in `OPS.DEMO_ACTIONS`.
 
 Gold notes: keys are deterministic MD5 hashes; `FACT_AGG_MODEL_CITY.vehicles`
 is semi-additive over time (sum across models/cities, never across snapshots);
@@ -93,3 +102,4 @@ Dynamic Tables with GEOGRAPHY columns are full-refresh only.
 | `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation        |
 | `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                    |
 | `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                |
+| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 5 tabs × every snapshot, no exceptions; `--cycle` clicks Load → waits for the DAG → Reset |

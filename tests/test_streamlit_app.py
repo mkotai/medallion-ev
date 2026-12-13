@@ -1,0 +1,88 @@
+# Headless run of ev_insights_app with streamlit.testing.AppTest against the real account.
+# Usage (Cortex Code sandbox): python3 tests/test_streamlit_app.py [ROLE] [--cycle]
+# Fails if any exception is rendered, for every snapshot in the selector.
+# --cycle also clicks the live-demo buttons for real: Load March -> wait for the DAG ->
+# Reset, and checks the button shown in each state (it loads and removes March/2023).
+import os
+import sys
+import time
+from pathlib import Path
+
+import streamlit as st
+from streamlit.testing.v1 import AppTest
+
+APP = Path(__file__).resolve().parents[1] / "ev_insights_app" / "streamlit_app.py"
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+ROLE = ARGS[0] if ARGS else "SYSADMIN"  # same role as the Workspace preview
+
+
+def new_app() -> AppTest:
+    at = AppTest.from_file(str(APP), default_timeout=180)
+    token = Path(os.environ["SNOWFLAKE_TOKEN_FILE_PATH"]).read_text().strip()
+    at.secrets["connections"] = {
+        "snowflake": {
+            "account": os.environ["SNOWFLAKE_ACCOUNT"],
+            "host": os.environ["SNOWFLAKE_HOST"],
+            "authenticator": "oauth",
+            "token": token,
+            "role": ROLE,
+            "warehouse": os.environ.get("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH"),
+        }
+    }
+    return at
+
+
+def check(at: AppTest, label: str) -> bool:
+    errors = [e.value for e in at.exception] + [e.value for e in at.error]
+    tabs = [t.label for t in at.tabs]
+    print(f"[{label}] tabs={tabs} metrics={len(at.metric)} dataframes={len(at.dataframe)} "
+          f"warnings={len(at.warning)} errors={len(errors)}")
+    for e in errors:
+        print("   ERROR:", str(e)[:500])
+    return not errors and len(tabs) == 5
+
+
+def keys(at: AppTest) -> set:
+    return {b.key for b in at.button if b.key}
+
+
+def demo_cycle() -> bool:
+    at = new_app().run()
+    if "confirm_load" not in keys(at):
+        print("[cycle] expected idle state with confirm_load, got", keys(at))
+        return False
+    t0 = time.time()
+    at.button(key="confirm_load").click().run()
+    ok = check(at, "after load click")
+    # Poll like the app does until the reset button appears (DAG finished)
+    for _ in range(18):
+        if "confirm_reset" in keys(at):
+            break
+        time.sleep(10)
+        st.cache_data.clear()  # app's poll clears the (process-global) cache the same way
+        at = new_app().run()
+    print(f"[cycle] loaded state after {time.time() - t0:.0f} s: {'confirm_reset' in keys(at)}")
+    ok &= "confirm_reset" in keys(at) and check(at, "loaded") and "2023-03" in [
+        str(o) for o in at.selectbox[0].options]
+    at.button(key="confirm_reset").click().run()
+    st.cache_data.clear()
+    at = new_app().run()
+    print("[cycle] idle again:", "confirm_load" in keys(at))
+    return ok and "confirm_load" in keys(at) and check(at, "after reset")
+
+
+def main() -> int:
+    at = new_app().run()
+    ok = check(at, "initial")
+    snaps = at.selectbox[0].options if at.selectbox else []
+    for s in snaps:
+        at.selectbox[0].select(s).run()
+        ok &= check(at, f"snapshot {s}")
+    if "--cycle" in sys.argv:
+        ok &= demo_cycle()
+    print("RESULT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
