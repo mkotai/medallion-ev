@@ -1,12 +1,22 @@
 # created-by: streamlit-in-workspaces; skill-version=1.1.0
 definition_version: 2
 entities:
-  streamlit_app:
+  ev_insights_app:
     type: streamlit
-    query_warehouse: "COMPUTE_WH"
-    compute_pool: "SYSTEM_COMPUTE_POOL_CPU"
-    main_file: streamlit_app.py
+    meta:
+      use_mixins:
+        - streamlit_shared
+    identifier:
+      name: QU95CNLMSG5Y7K68
+      database: EV_DEMO
+      schema: SEMANTIC
+mixins:
+  streamlit_shared:
     artifacts:
       - pyproject.toml
       - streamlit_app.py
       - .streamlit/config.toml
+    title: EV Insights
+    query_warehouse: COMPUTE_WH
+    compute_pool: SYSTEM_COMPUTE_POOL_CPU
+    main_file: streamlit_app.py
