@@ -17,7 +17,7 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 | 2.3 | Gold: agregados, dimensões, fatos | `dbt_ev/`: 4 dimensões, fato, bridge, fato agregada (DT incremental) + views | OK |
 | 2.4 | Recursos adequados: Snowpark, dbt, DT, Iceberg | Snowpark (ingestão), dbt (Gold), DT (Silver/Gold), Iceberg (Silver no GCS), com justificativa no journal | OK |
 | 2.5 | **Bônus:** Openflow (Postgres, CDC, fluxo visual) | — | **Pendente (ativa, I3)**: depende de um Postgres acessível; trade-offs já discutidos na comparação de orquestração |
-| 3.1 | DQ: schema | `schema_hash` e dicionário de colunas gravados por arquivo em `EV_SOURCE_FILES`; parser posicional por `fieldName` | **Parcial, a confirmar (I2)**: a aba "6. Data quality" mostra o diff de colunas, mas um schema novo não gera alerta. O usuário informou que implantou a checagem; não havia evidência no repositório nem na conta em 13/12 |
+| 3.1 | DQ: schema | `schema_hash` e dicionário de colunas gravados por arquivo em `EV_SOURCE_FILES`; parser posicional por `fieldName` | **OK (I2, confirmado pelo usuário)**: checagem na aba "6. Data quality": impressão digital por arquivo com status SAME/CHANGED, diff de colunas (ADDED/REMOVED/TYPE_CHANGED), 17 campos da Silver × presentes e KPI de schema. **Escopo:** é visual; não há alerta automático (um schema novo não chega ao e-mail nem bloqueia a carga) |
 | 3.2 | Completeness | Regras `*_MISSING`, DMFs de nulos (Silver e Gold), testes dbt `not_null` | OK |
 | 3.3 | Uniqueness | `DUPLICATE_KEY` na quarentena, DMF de duplicados, dbt `unique` / `unique_combination` | OK |
 | 3.4 | Integridade referencial | dbt `relationships` (fato → dimensões), DMF de nulos nas FKs | OK |
@@ -33,7 +33,7 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 | 5.3 | Qual camada fica em formato aberto | Silver (decisão do usuário, justificada) | OK |
 | 6.1 | Compartilhar a Gold com outras contas, na org e fora dela | Listing privado com auto-fulfillment cross-region para DW49088 (fora da org), **consumo confirmado**; V2 em DRAFT para a demo | **Parcial, a confirmar (I7)**: o usuário informou que fez o compartilhamento dentro da org (contas ACME e AUTO_DATA_UNLIMITED); em 13/12 o listing e os shares de `vob46795` apontavam só para DW49088 |
 | 6.2 | Discussão: métodos de sharing e quando usar | Tabela de alternativas na seção "Compartilhamento" | OK |
-| 6.3 | Discussão: governança e controle de acesso no dado compartilhado | `resharing: false`, `SUB_DATABASE`, secure views sugeridas | **Parcial, aceito (I1 ignorado, decisão do usuário)**: sem masking nem row access policy; o share expõe `dol_vehicle_id` e `vin_1_10`; o tema fica na discussão (secure views, policies, `resharing: false`) |
+| 6.3 | Discussão: governança e controle de acesso no dado compartilhado | `SHARE_VIEWS.V_EV_REGISTRATION` e `V_REGISTRATION_UTILITY` (secure views sem `dol_vehicle_id`, `vin_1_10` e `load_id`; `vehicle_key` com hash e salt), `resharing: false`, `SUB_DATABASE`; alternativas (masking com `INVOKER_SHARE()`, projection policy, só agregados) no journal 13/12 | **OK (I1 implantado)**; falta a validação na DW49088 após a replicação |
 | 7 | 2–4 insights em Streamlit ou Notebook | `ev_insights_app/`: adoção mensal, BEV × PHEV por condado, autonomia, preço; teste `AppTest` | OK |
 
 ### Parte 2: semântica e IA
@@ -57,7 +57,7 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 | 9.3 | Abordagem de orquestração | Journal 13/12, seção de comparação | OK |
 | 9.4 | Considerações de CI/CD | Só uma menção (PAT para GitHub Actions, Git repository clone) | **Doc** (o PDF pede *considerações*; um workflow real é opcional, gap I4) |
 | 9.5 | Repositório GitHub com todo o código | `mkotai/medallion-ev`; **arquivos das etapas 6–8 ainda sem commit** | **Parcial** (ação do usuário) |
-| 9.6 | Testes e lint | 3 testes SQL, dbt (24 asserts no `schema.yml` + 3 singulares), 3 testes Python | **Parcial, aceito (I4 ignorado)**: o `sqlfluff` está configurado, mas não foi executado; os testes rodam à mão |
+| 9.6 | Testes e lint | 3 testes SQL, dbt (23 testes: 20 genéricos no `schema.yml` + 3 singulares), 3 testes Python | **Parcial, aceito (I4 ignorado)**: o `sqlfluff` está configurado, mas não foi executado; os testes rodam à mão |
 | 9.7 | Consciência de custo (compute, storage, transfer, sharing) | `OPS.V_COST_*` (inclusive a nova `V_COST_CORTEX_AI`), resource monitor, análise Iceberg cross-cloud | **Parcial, aceito (I5 ignorado)**: o custo da replicação do listing em us-east-2 não foi medido |
 | 9.8 | Adoção do Cortex Code | Journals com prompt → ação → resultado, `V_COST_CORTEX_CODE` | OK |
 | 9.9 | Slides (10 min: caso, arquitetura, trade-offs, valor vs Spark/Lakehouse) | — | **Doc** (apresentação; inclui a narrativa "valor vs Spark/Lakehouse") |
@@ -69,8 +69,8 @@ Decisão do usuário (13/12) sobre cada gap:
 
 | # | Gap | Requisito | Decisão |
 |---|---|---|---|
-| I1 | Governança no share (masking / secure views; o share expõe `dol_vehicle_id` e `vin_1_10`) | 6.3 | **Ignorar**: fica só na discussão |
-| I2 | Checagem de mudança de schema (`schema_hash` não comparado) | 3.1 | **Informado pelo usuário como implantado; evidência a confirmar** (não encontrada no repositório nem na conta em 13/12). Quando confirmado, entra na seção Schema da aba "6. Data quality" |
+| I1 | Governança no share | 6.3 | **Implantado**: secure views + `vehicle_key` com hash e salt; fato e bridge fora do share |
+| I2 | Checagem de mudança de schema | 3.1 | **Implantado (confirmado pelo usuário)**: comparação do `schema_hash` e diff de colunas na seção Schema da aba "6. Data quality". Sem alerta automático (limitação aceita) |
 | I3 | Openflow (bônus) | 2.5 | **Pendência ativa** |
 | I4 | Lint (`sqlfluff`) e testes automatizados | 9.6 | **Ignorar** |
 | I5 | Custo da replicação do listing | 9.7 | **Ignorar** |
@@ -87,9 +87,9 @@ Decisão do usuário (13/12) sobre cada gap:
 | 1 | Journal 13/12 (7.5) × `sql/00_setup.sql` | O journal dizia que o `EV_ANALYST` só acessa via Semantic View, mas ele tem `SELECT` nas tabelas e views futuras da Gold (testado: lê 44.588 na fato) | **Corrigido no journal.** Decisão do usuário: manter (o analista também usa BI direto) ou revogar para forçar o caminho semântico |
 | 2 | README (ordem de execução) | O app vinha antes da Semantic View e do agente, de que a aba Ask depende; e a linha dizia "5 tabs" | **Corrigido** (app = passo 14, "Ask (AI)" + 5 abas) |
 | 3 | README (status) | "Orchestration, sharing, semantic model and apps are in progress" | **Corrigido** |
-| 4 | `00_setup.sql` / journal 12/12 | Schemas `SHARE_VIEWS` (grants e future grants para o `EV_ANALYST`) e `PUBLIC` existem vazios; o journal fala em "8 schemas" e são 9 com `PUBLIC` | Decidir: usar `SHARE_VIEWS` no gap I1 ou remover |
-| 5 | Comentário da tag `PII` ("for masking") | Não há masking policy | Ligado ao gap I1 |
-| 6 | README "21 tests" (dbt) | Hoje são 24 asserts no `schema.yml` + 3 testes singulares, depois da view da SV | Recontar pelo `dbt build` e atualizar |
+| 4 | `00_setup.sql` / journal 12/12 | O schema `SHARE_VIEWS` existia vazio; `PUBLIC` está vazio; o journal fala em "8 schemas" e são 9 com `PUBLIC` | `SHARE_VIEWS` **resolvido** (2 secure views do share); `PUBLIC` continua vazio |
+| 5 | Comentário da tag `PII` ("for masking") | Não há masking policy | Proteção feita por secure view (I1); a tag continua sem uso |
+| 6 | README "21 tests" (dbt) | Eram 21 em 12/12; hoje são 23 (20 genéricos + 3 singulares, contados por `dbt list --resource-type test`). A contagem "24" desta matriz também estava errada | **Corrigido** no README e nesta matriz |
 | 7 | Journal 13/12, Pendências | Linhas antigas: commit das etapas 4–5 (já feito), e-mails esperados às 05:09 e 06:38 (já passaram) | **Atualizadas** nesta etapa |
 | 8 | Journal 13/12, tabela de custos da etapa 5 | Números de 12/12 (Cortex Code 35,99 créditos); hoje são 64,77 | Esperado (é um retrato datado); a demo deve usar `V_COST_SUMMARY` ao vivo |
 | 9 | `test_agent.py` × app | O teste do agente roda como `EV_ANALYST`; o app roda como SYSADMIN (papel do Workspace) | Documentado como trade-off; no deploy como objeto Streamlit, usar o papel de negócio |
