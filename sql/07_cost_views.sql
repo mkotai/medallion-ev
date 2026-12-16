@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS EV_DEMO.OPS.COST_PARAMS (
 COMMENT = 'Cost parameters for OPS cost views.';
 
 MERGE INTO EV_DEMO.OPS.COST_PARAMS t
-USING (SELECT 'CREDIT_PRICE_USD' AS param, 3.00 AS value, 'Price per credit used for USD estimates' AS note) s
+USING (SELECT 'CREDIT_PRICE_USD' AS param, {{ credit_price_usd }} AS value, 'Price per credit used for USD estimates' AS note) s
   ON t.param = s.param
 WHEN MATCHED THEN UPDATE SET value = s.value, note = s.note
 WHEN NOT MATCHED THEN INSERT (param, value, note) VALUES (s.param, s.value, s.note);

@@ -11,6 +11,6 @@ dbt_ev:
       user: ""
       role: EV_ENGINEER
       database: EV_DEMO
-      warehouse: COMPUTE_WH
+      warehouse: "{{ env_var('DBT_WAREHOUSE', 'COMPUTE_WH') }}"
       schema: GOLD
       threads: 4

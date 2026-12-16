@@ -140,7 +140,7 @@ CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
       QUESTION 'What is the YoY growth trend in EV registrations?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT m.model_year, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   registered_vehicles - LAG(registered_vehicles) OVER (ORDER BY m.model_year) AS yoy_change,
   ROUND(100 * yoy_change / NULLIF(LAG(registered_vehicles) OVER (ORDER BY m.model_year), 0), 1) AS yoy_growth_pct
@@ -152,7 +152,7 @@ GROUP BY m.model_year ORDER BY m.model_year'
       QUESTION 'Which regions have the highest EV adoption rates?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT p.county, p.state, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (), 1) AS share_of_ev_fleet_pct,
   ROUND(100 * COUNT_IF(m.ev_type_code = ''BEV'') / registered_vehicles, 1) AS bev_share_pct
@@ -164,7 +164,7 @@ GROUP BY p.county, p.state ORDER BY registered_vehicles DESC LIMIT 10'
       QUESTION 'What is our market penetration by vehicle type (BEV vs PHEV)?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT r.snapshot_date, m.ev_type_code, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (PARTITION BY r.snapshot_date), 1) AS share_of_ev_fleet_pct
 FROM registrations AS r JOIN models AS m ON r.model_key = m.model_key
@@ -174,7 +174,7 @@ GROUP BY r.snapshot_date, m.ev_type_code ORDER BY r.snapshot_date, m.ev_type_cod
       QUESTION 'Compare Tesla vs other manufacturers in market share by region'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT p.county, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   COUNT_IF(m.make = ''TESLA'') AS tesla_vehicles,
   registered_vehicles - tesla_vehicles AS other_vehicles,
@@ -187,7 +187,7 @@ GROUP BY p.county ORDER BY registered_vehicles DESC LIMIT 10'
       QUESTION 'What percentage of EVs are eligible for CAFV incentives?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT r.cafv_eligibility, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (), 1) AS pct_of_evs
 FROM registrations AS r
@@ -198,7 +198,7 @@ GROUP BY r.cafv_eligibility ORDER BY registered_vehicles DESC'
       QUESTION 'Which vehicle models are trending in specific demographics?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'WITH last2 AS (SELECT snapshot_date, DENSE_RANK() OVER (ORDER BY snapshot_date DESC) AS rk FROM snapshots)
 SELECT p.county, m.make, m.model,
   COUNT_IF(l.rk = 1) AS vehicles_latest, COUNT_IF(l.rk = 2) AS vehicles_previous,
@@ -212,7 +212,7 @@ GROUP BY p.county, m.make, m.model ORDER BY mom_change DESC LIMIT 10'
       QUESTION 'How did EV registrations change month over month by make?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'WITH last2 AS (SELECT snapshot_date, DENSE_RANK() OVER (ORDER BY snapshot_date DESC) AS rk FROM snapshots)
 SELECT m.make, COUNT_IF(l.rk = 1) AS vehicles_latest, COUNT_IF(l.rk = 2) AS vehicles_previous,
   vehicles_latest - vehicles_previous AS mom_change
@@ -224,7 +224,7 @@ GROUP BY m.make ORDER BY ABS(mom_change) DESC LIMIT 10'
       QUESTION 'What is the month-over-month growth in EV registrations?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT r.snapshot_date, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   COUNT_IF(m.ev_type_code = ''BEV'') AS bev_vehicles, registered_vehicles - bev_vehicles AS phev_vehicles,
   registered_vehicles - LAG(registered_vehicles) OVER (ORDER BY r.snapshot_date) AS mom_change,
@@ -236,7 +236,7 @@ GROUP BY r.snapshot_date ORDER BY r.snapshot_date'
       QUESTION 'What is the BEV and PHEV share by county for vehicles served by Puget Sound Energy?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT p.county, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   COUNT_IF(m.ev_type_code = ''BEV'') AS bev_vehicles, registered_vehicles - bev_vehicles AS phev_vehicles,
   ROUND(100 * bev_vehicles / registered_vehicles, 1) AS bev_share_pct,
@@ -249,7 +249,7 @@ GROUP BY p.county ORDER BY registered_vehicles DESC'
       QUESTION 'Which models had the largest change in registrations in the last two months?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'WITH last2 AS (SELECT snapshot_date, DENSE_RANK() OVER (ORDER BY snapshot_date DESC) AS rk FROM snapshots)
 SELECT m.make, m.model, m.ev_type_code, COUNT_IF(l.rk = 1) AS vehicles_latest, COUNT_IF(l.rk = 2) AS vehicles_previous,
   vehicles_latest - vehicles_previous AS mom_change
@@ -261,7 +261,7 @@ GROUP BY m.make, m.model, m.ev_type_code ORDER BY ABS(mom_change) DESC LIMIT 10'
       QUESTION 'Which model grew the most in each county?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'WITH last2 AS (SELECT snapshot_date, DENSE_RANK() OVER (ORDER BY snapshot_date DESC) AS rk FROM snapshots)
 SELECT p.county, m.make, m.model, COUNT_IF(l.rk = 1) AS vehicles_latest, COUNT_IF(l.rk = 2) AS vehicles_previous,
   vehicles_latest - vehicles_previous AS mom_change
@@ -276,7 +276,7 @@ ORDER BY mom_change DESC'
       QUESTION 'Which counties have the highest and lowest EV adoption?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT p.county, COUNT(r.dol_vehicle_id) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (), 2) AS share_of_ev_fleet_pct,
   IFF(RANK() OVER (ORDER BY registered_vehicles DESC) <= 10, ''TOP 10'', ''BOTTOM 10'') AS rank_group
@@ -290,7 +290,7 @@ ORDER BY registered_vehicles DESC'
       QUESTION 'What are the top models by average electric range for BEV and PHEV?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT m.ev_type_code, m.make, m.model, COUNT(r.electric_range_mi) AS vehicles_with_range,
   ROUND(AVG(r.electric_range_mi), 0) AS avg_electric_range_mi
 FROM registrations AS r JOIN models AS m ON r.model_key = m.model_key
@@ -303,7 +303,7 @@ ORDER BY m.ev_type_code, avg_electric_range_mi DESC'
       QUESTION 'Which makes have the best average electric range overall, for BEV and for PHEV?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT COALESCE(m.ev_type_code, ''ALL'') AS ev_type, m.make, COUNT(r.electric_range_mi) AS vehicles_with_range,
   ROUND(AVG(r.electric_range_mi), 0) AS avg_electric_range_mi
 FROM registrations AS r JOIN models AS m ON r.model_key = m.model_key
@@ -316,7 +316,7 @@ ORDER BY ev_type, avg_electric_range_mi DESC'
       QUESTION 'Which model has the best price with medium to high electric range?'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
-      VERIFIED_BY '(STEWARD = marlon.kotai)'
+      VERIFIED_BY '(STEWARD = {{ steward }})'
       SQL 'SELECT m.make, m.model, m.ev_type_code, COUNT(r.base_msrp_usd) AS vehicles_with_msrp,
   ROUND(AVG(r.base_msrp_usd), 0) AS avg_base_msrp_usd, ROUND(AVG(r.electric_range_mi), 0) AS avg_electric_range_mi
 FROM registrations AS r JOIN models AS m ON r.model_key = m.model_key

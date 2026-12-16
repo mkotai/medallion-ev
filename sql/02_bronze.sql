@@ -37,6 +37,7 @@ CREATE STAGE IF NOT EXISTS EV_DEMO.RAW.EV_LANDING
 -- -----------------------------------------------------------------------------
 ALTER STAGE EV_DEMO.RAW.EV_LANDING REFRESH;
 
+-- No RETURN in top-level blocks: under EXECUTE IMMEDIATE FROM it ends the whole file.
 BEGIN
   LET n NUMBER := (
     SELECT COUNT(*) FROM DIRECTORY(@EV_DEMO.RAW.EV_LANDING)
@@ -47,9 +48,7 @@ BEGIN
       FROM 'snow://workspace/{{ workspace }}/versions/live/Source/'
       FILES = ('ElectricVehiclePopulationData.json');
     ALTER STAGE EV_DEMO.RAW.EV_LANDING REFRESH;
-    RETURN 'January file copied to the landing stage';
   END IF;
-  RETURN 'January file already in the landing stage';
 END;
 
 SELECT relative_path, size, md5, last_modified

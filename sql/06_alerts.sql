@@ -1,3 +1,4 @@
+--!jinja
 -- =============================================================================
 -- sql/06_alerts.sql
 -- Email alerting for the EV pipeline: one consolidated, serverless alert over
@@ -7,19 +8,31 @@
 -- Grid, not email (docs); DAG failures reach the alert via PIPELINE_RUNS and
 -- TASK_HISTORY instead.
 -- Roles: ACCOUNTADMIN (integration + account grant), then EV_ENGINEER.
+-- Run through deploy.sql (Jinja template: warehouse). Recipient = alert_email in
+-- OPS.DEPLOY_CONFIG (default: email of the deploying user).
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
 -- 1. Email notification integration (account level)
---    The recipient must be a verified email of a user in this account.
+--    The recipient must be a verified email of a user in this account
+--    (Snowsight: user menu > Settings > Email > Verify), otherwise Snowflake
+--    rejects the integration. The ALTER keeps the recipient in sync on re-runs.
 -- -----------------------------------------------------------------------------
 USE ROLE ACCOUNTADMIN;
 
-CREATE NOTIFICATION INTEGRATION IF NOT EXISTS EV_EMAIL_INT
-  TYPE = EMAIL
-  ENABLED = TRUE
-  ALLOWED_RECIPIENTS = ('marlon.kotai@gmail.com')
-  COMMENT = 'EV_DEMO pipeline alerts (OPS.ALERT_EV_PIPELINE).';
+-- No RETURN in top-level blocks: under EXECUTE IMMEDIATE FROM it ends the whole file.
+DECLARE
+  no_email EXCEPTION (-20021, 'No alert email: set alert_email in deploy.sql or an email on the deploying user, verify it, then re-run deploy.sql USING (start_step => ''06'').');
+BEGIN
+  LET email VARCHAR := (SELECT MAX(value) FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'alert_email');
+  IF (COALESCE(email, '') = '') THEN
+    RAISE no_email;
+  END IF;
+  LET recipients VARCHAR := '(''' || REPLACE(email, '''', '''''') || ''')';
+  EXECUTE IMMEDIATE 'CREATE NOTIFICATION INTEGRATION IF NOT EXISTS EV_EMAIL_INT TYPE = EMAIL ENABLED = TRUE '
+    || 'ALLOWED_RECIPIENTS = ' || recipients || ' COMMENT = ''EV_DEMO pipeline alerts (OPS.ALERT_EV_PIPELINE).''';
+  EXECUTE IMMEDIATE 'ALTER NOTIFICATION INTEGRATION EV_EMAIL_INT SET ALLOWED_RECIPIENTS = ' || recipients;
+END;
 
 GRANT USAGE ON INTEGRATION EV_EMAIL_INT TO ROLE EV_ENGINEER;
 -- Serverless alerts (no warehouse wake-up per check)
@@ -30,7 +43,7 @@ GRANT EXECUTE MANAGED ALERT ON ACCOUNT TO ROLE EV_ENGINEER;
 -- -----------------------------------------------------------------------------
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 CREATE OR REPLACE VIEW EV_DEMO.OPS.V_PIPELINE_ISSUES
 COMMENT = 'Pipeline issues for alerting: failed runs/tasks, failed DQ expectations, failed DT refreshes.'
@@ -87,6 +100,7 @@ CREATE OR REPLACE ALERT EV_DEMO.OPS.ALERT_EV_PIPELINE
   ))
   THEN
     BEGIN
+      LET recipient VARCHAR := (SELECT MAX(value) FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'alert_email');
       LET body VARCHAR := (
         SELECT 'New EV_DEMO pipeline issues:\n\n'
                || LISTAGG('- [' || source || '] ' || object_name || ' | ' || detail
@@ -96,7 +110,7 @@ CREATE OR REPLACE ALERT EV_DEMO.OPS.ALERT_EV_PIPELINE
       );
       CALL SYSTEM$SEND_EMAIL(
         'EV_EMAIL_INT',
-        'marlon.kotai@gmail.com',
+        :recipient,
         '[EV_DEMO] Pipeline alert',
         :body
       );

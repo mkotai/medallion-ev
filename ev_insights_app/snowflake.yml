@@ -7,7 +7,7 @@ entities:
       use_mixins:
         - streamlit_shared
     identifier:
-      name: QU95CNLMSG5Y7K68
+      name: EV_INSIGHTS_APP
       database: EV_DEMO
       schema: SEMANTIC
 mixins:

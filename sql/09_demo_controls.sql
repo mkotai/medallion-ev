@@ -25,7 +25,7 @@ CREATE STAGE IF NOT EXISTS EV_DEMO.RAW.EV_DEMO_STAGING
 
 -- One-time: put the March file in staging (from the Workspace repo)
 COPY FILES INTO @EV_DEMO.RAW.EV_DEMO_STAGING/ev_population/
-  FROM 'snow://workspace/USER$.PUBLIC."medallion-ev"/versions/live/Source/'
+  FROM 'snow://workspace/{{ workspace }}/versions/live/Source/'
   FILES = ('ElectricVehiclePopulationData_2023-03.json');
 
 CREATE TABLE IF NOT EXISTS EV_DEMO.OPS.DEMO_ACTIONS (

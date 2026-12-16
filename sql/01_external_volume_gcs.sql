@@ -44,6 +44,7 @@ GRANT USAGE ON EXTERNAL VOLUME EV_GCS_ICEBERG_VOL TO ROLE EV_ENGINEER;
 
 -- Checks: same URL as the config (IF NOT EXISTS never changes an existing
 -- volume) and read/write/list/delete access. Stops the deploy when they fail.
+-- No RETURN in top-level blocks: under EXECUTE IMMEDIATE FROM it ends the whole file.
 DESC EXTERNAL VOLUME EV_GCS_ICEBERG_VOL;
 DECLARE
   url_mismatch EXCEPTION (-20011, 'EV_GCS_ICEBERG_VOL exists with a STORAGE_BASE_URL different from gcs_base_url in deploy.sql. Align the config, or drop the volume (only if no Iceberg table uses it) and re-run.');
@@ -60,5 +61,4 @@ BEGIN
   IF (NOT v:success::BOOLEAN) THEN
     RAISE not_verified;
   END IF;
-  RETURN 'EV_GCS_ICEBERG_VOL verified (service account ' || loc:STORAGE_GCP_SERVICE_ACCOUNT::STRING || ')';
 END;

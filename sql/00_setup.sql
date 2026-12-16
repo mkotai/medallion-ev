@@ -20,11 +20,11 @@ GRANT ROLE EV_ANALYST TO ROLE EV_ENGINEER;  -- engineer inherits analyst view
 GRANT ROLE EV_ENGINEER TO ROLE SYSADMIN;    -- keep hierarchy under SYSADMIN
 
 -- admin_user empty = the user running the deploy
+-- No RETURN in top-level blocks: under EXECUTE IMMEDIATE FROM it ends the whole file.
 BEGIN
   LET u VARCHAR := {% if admin_user %}'{{ admin_user }}'{% else %}CURRENT_USER(){% endif %};
   EXECUTE IMMEDIATE 'GRANT ROLE EV_ENGINEER TO USER "' || u || '"';
   EXECUTE IMMEDIATE 'GRANT ROLE EV_ANALYST TO USER "' || u || '"';
-  RETURN 'EV_ENGINEER and EV_ANALYST granted to ' || u;
 END;
 
 -- -----------------------------------------------------------------------------
@@ -63,9 +63,7 @@ BEGIN
   LET cur VARCHAR := (SELECT "value" FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())));
   IF (cur = 'DISABLED' AND '{{ cortex_cross_region }}' <> '') THEN
     ALTER ACCOUNT SET CORTEX_ENABLED_CROSS_REGION = '{{ cortex_cross_region }}';
-    RETURN 'CORTEX_ENABLED_CROSS_REGION set to {{ cortex_cross_region }}';
   END IF;
-  RETURN 'CORTEX_ENABLED_CROSS_REGION kept: ' || cur;
 END;
 
 -- -----------------------------------------------------------------------------
@@ -172,7 +170,6 @@ BEGIN
   ) s ON t.key = s.key
   WHEN MATCHED THEN UPDATE SET value = s.value, updated_at = CURRENT_TIMESTAMP()
   WHEN NOT MATCHED THEN INSERT (key, value) VALUES (s.key, s.value);
-  RETURN 'DEPLOY_CONFIG: admin_user=' || u || ', alert_email=' || alert_email;
 END;
 
 -- -----------------------------------------------------------------------------

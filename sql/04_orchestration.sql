@@ -12,11 +12,17 @@ USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 1. Upload event: directory table AUTO_REFRESH + stream on the stage
---    Internal-stage AUTO_REFRESH is Open Preview and AWS-only; this account is
---    AWS_US_WEST_2. Observed latency upload -> stream: ~1-2.5 min.
---    Fallback on GCP/Azure: ALTER STAGE ... REFRESH at the start of the root task.
+--    Internal-stage AUTO_REFRESH is Open Preview and AWS-only: enabled only when
+--    the account runs on AWS. Observed latency upload -> stream: ~1-2.5 min.
+--    On GCP/Azure the event comes from an explicit ALTER STAGE ... REFRESH (the
+--    demo load procedure in 09 and 13_demo_baseline already do it).
 -- -----------------------------------------------------------------------------
-ALTER STAGE EV_DEMO.RAW.EV_LANDING SET DIRECTORY = (AUTO_REFRESH = TRUE);
+-- No RETURN in top-level blocks: under EXECUTE IMMEDIATE FROM it ends the whole file.
+BEGIN
+  IF (CONTAINS(CURRENT_REGION(), 'AWS_')) THEN
+    ALTER STAGE EV_DEMO.RAW.EV_LANDING SET DIRECTORY = (AUTO_REFRESH = TRUE);
+  END IF;
+END;
 
 CREATE STREAM IF NOT EXISTS EV_DEMO.RAW.EV_LANDING_FILES_STREAM
   ON STAGE EV_DEMO.RAW.EV_LANDING

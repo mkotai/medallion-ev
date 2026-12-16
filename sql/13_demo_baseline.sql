@@ -1,0 +1,134 @@
+--!jinja
+-- =============================================================================
+-- sql/13_demo_baseline.sql — Demo baseline (Jan + Feb 2023) and readiness check
+--   1. February/2023 arrives like any monthly file: landing stage -> Task DAG
+--      (ingest -> Silver/Gold refresh -> finalizer reconciliation). Skipped when
+--      already in Bronze. March stays staged for the live "Load March" button.
+--   2. OPS.SP_DEMO_READINESS(): one row per check (PASS / WARN / FAIL); the last
+--      statement of deploy.sql. Run it again before every demo.
+-- Role: EV_ENGINEER (ACCOUNTADMIN for the final check, to also see listings).
+-- Run through deploy.sql (Jinja template: warehouse, workspace).
+-- =============================================================================
+USE ROLE EV_ENGINEER;
+USE SECONDARY ROLES NONE;
+USE WAREHOUSE {{ warehouse }};
+
+-- -----------------------------------------------------------------------------
+-- 1. February baseline
+-- -----------------------------------------------------------------------------
+-- No RETURN in top-level blocks: under EXECUTE IMMEDIATE FROM it ends the whole file.
+BEGIN
+  LET feb NUMBER := (SELECT COUNT(*) FROM EV_DEMO.BRONZE.EV_SOURCE_FILES WHERE snapshot_date = '2023-02-28');
+  IF (feb = 0) THEN
+    COPY FILES INTO @EV_DEMO.RAW.EV_LANDING/ev_population/
+      FROM 'snow://workspace/{{ workspace }}/versions/live/Source/'
+      FILES = ('ElectricVehiclePopulationData_2023-02.json');
+    -- Same accelerated trigger as the demo button: sync the directory now, run the DAG
+    ALTER STAGE EV_DEMO.RAW.EV_LANDING REFRESH;
+    EXECUTE TASK EV_DEMO.OPS.T_INGEST AWAIT;
+  END IF;
+END;
+
+-- -----------------------------------------------------------------------------
+-- 2. Readiness check (caller's rights: SHOW sees what the calling role sees)
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE EV_DEMO.OPS.SP_DEMO_READINESS()
+RETURNS TABLE (check_name VARCHAR, status VARCHAR, detail VARCHAR)
+LANGUAGE SQL
+COMMENT = 'Demo readiness: data baseline, reconciliation, pipeline objects, AI, app, sharing. One row per check.'
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+  res ARRAY DEFAULT ARRAY_CONSTRUCT();
+  n NUMBER;
+  m NUMBER;
+  txt VARCHAR;
+  ts VARCHAR;
+  consumer VARCHAR;
+  rs RESULTSET;
+BEGIN
+  -- Data baseline: Jan + Feb in Gold, March not loaded yet
+  SELECT LISTAGG(TO_VARCHAR(snapshot_date), ', ') WITHIN GROUP (ORDER BY snapshot_date),
+         COUNT_IF(snapshot_date IN ('2023-01-31', '2023-02-28')),
+         COUNT_IF(snapshot_date = '2023-03-31')
+    INTO :txt, :n, :m
+    FROM EV_DEMO.GOLD.DIM_SNAPSHOT;
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'SNAPSHOTS',
+           's', IFF(n = 2 AND m = 0, 'PASS', IFF(n = 2, 'WARN', 'FAIL')),
+           'd', COALESCE(txt, 'none') || IFF(m > 0, ' (March loaded: use Reset in the app before the demo)', '')));
+
+  -- Reconciliation now: Bronze = Silver + excluded = Gold fact = Gold aggregate
+  LET bronze NUMBER := (SELECT COUNT(*) FROM EV_DEMO.BRONZE.EV_SOURCE_ROWS);
+  LET silver NUMBER := (SELECT COUNT(*) FROM EV_DEMO.SILVER.EV_VEHICLE);
+  LET excluded NUMBER := (SELECT COUNT(DISTINCT load_id, row_num) FROM EV_DEMO.SILVER.EV_QUARANTINE WHERE excluded_from_silver);
+  LET gold_fact NUMBER := (SELECT COUNT(*) FROM EV_DEMO.GOLD.FACT_EV_REGISTRATION);
+  LET gold_agg NUMBER := (SELECT COALESCE(SUM(vehicles), 0) FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY);
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'RECONCILIATION',
+           's', IFF(bronze = silver + excluded AND silver = gold_fact AND gold_fact = gold_agg, 'PASS', 'FAIL'),
+           'd', 'bronze ' || bronze || ' = silver ' || silver || ' + excluded ' || excluded
+                || ' | gold fact ' || gold_fact || ' | gold agg ' || gold_agg));
+
+  SELECT MAX_BY(status, finished_at), MAX(finished_at)::VARCHAR INTO :txt, :ts FROM EV_DEMO.OPS.PIPELINE_RUNS;
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'LAST_DAG_RUN', 's', IFF(txt = 'OK', 'PASS', 'FAIL'),
+           'd', COALESCE(txt, 'no run') || ' at ' || COALESCE(ts, '-')));
+
+  -- March file staged for the live load button
+  LIST @EV_DEMO.RAW.EV_DEMO_STAGING/ev_population/;
+  SELECT COUNT(*) INTO :n FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+    WHERE "name" ILIKE '%ElectricVehiclePopulationData_2023-03.json';
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'MARCH_STAGED', 's', IFF(n = 1, 'PASS', 'FAIL'),
+           'd', 'RAW.EV_DEMO_STAGING/ev_population/ElectricVehiclePopulationData_2023-03.json'));
+
+  -- Pipeline objects
+  SHOW TASKS IN SCHEMA EV_DEMO.OPS;
+  SELECT COUNT_IF("state" = 'started'), COUNT(*) INTO :n, :m FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'TASK_DAG', 's', IFF(n = 4 AND m = 4, 'PASS', 'FAIL'),
+           'd', n || ' of ' || m || ' tasks started (expected 4)'));
+
+  SHOW DYNAMIC TABLES IN DATABASE EV_DEMO;
+  SELECT COUNT_IF("scheduling_state" = 'ACTIVE'), COUNT(*) INTO :n, :m FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'DYNAMIC_TABLES', 's', IFF(n = m AND m >= 10, 'PASS', 'FAIL'),
+           'd', n || ' of ' || m || ' active'));
+
+  SHOW ALERTS LIKE 'ALERT_EV_PIPELINE' IN SCHEMA EV_DEMO.OPS;
+  SELECT COUNT_IF("state" = 'started') INTO :n FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'ALERT', 's', IFF(n = 1, 'PASS', 'FAIL'), 'd', 'OPS.ALERT_EV_PIPELINE started'));
+
+  n := (SELECT PARSE_JSON(SYSTEM$VERIFY_EXTERNAL_VOLUME('EV_GCS_ICEBERG_VOL')):success::BOOLEAN::NUMBER);
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'ICEBERG_VOLUME', 's', IFF(n = 1, 'PASS', 'FAIL'), 'd', 'EV_GCS_ICEBERG_VOL read/write/list/delete'));
+
+  -- Conversational analytics and app
+  SHOW SEMANTIC VIEWS LIKE 'EV_REGISTRATIONS_SV' IN SCHEMA EV_DEMO.SEMANTIC;
+  SELECT COUNT(*) INTO :n FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  SHOW AGENTS LIKE 'EV_ASSISTANT' IN SCHEMA EV_DEMO.SEMANTIC;
+  SELECT COUNT(*) INTO :m FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'SEMANTIC_VIEW_AGENT', 's', IFF(n = 1 AND m = 1, 'PASS', 'FAIL'),
+           'd', 'SEMANTIC.EV_REGISTRATIONS_SV + SEMANTIC.EV_ASSISTANT'));
+
+  SHOW STREAMLITS LIKE 'EV_INSIGHTS_APP' IN SCHEMA EV_DEMO.SEMANTIC;
+  SELECT COUNT(*) INTO :n FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'STREAMLIT_APP', 's', IFF(n = 1, 'PASS', 'FAIL'), 'd', 'SEMANTIC.EV_INSIGHTS_APP'));
+
+  -- Sharing (listings are visible to ACCOUNTADMIN only)
+  SELECT MAX(value) INTO :consumer FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'listing_consumer';
+  IF (COALESCE(consumer, '') = '') THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'LISTINGS', 's', 'PASS', 'd', 'No listing_consumer configured: shares only'));
+  ELSEIF (CURRENT_ROLE() <> 'ACCOUNTADMIN') THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'LISTINGS', 's', 'WARN', 'd', 'Run as ACCOUNTADMIN to check the listings'));
+  ELSE
+    SHOW LISTINGS LIKE 'EV_DEMO_GOLD_LISTING%';
+    SELECT COUNT(*), LISTAGG("name" || '=' || "state", ', ') INTO :n, :txt FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'LISTINGS', 's', IFF(n = 2, 'PASS', 'FAIL'),
+             'd', COALESCE(txt, 'none') || ' (consumer ' || consumer || ')'));
+  END IF;
+
+  rs := (SELECT f.value:c::VARCHAR AS check_name, f.value:s::VARCHAR AS status, f.value:d::VARCHAR AS detail
+         FROM TABLE(FLATTEN(INPUT => :res)) AS f ORDER BY f.index);
+  RETURN TABLE(rs);
+END;
+$$;
+
+-- Final result of deploy.sql
+USE ROLE ACCOUNTADMIN;
+CALL EV_DEMO.OPS.SP_DEMO_READINESS();

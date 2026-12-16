@@ -4,6 +4,8 @@ Medallion pipeline (Bronze / Silver / Gold) on Snowflake for the Washington
 State **Electric Vehicle Population** dataset (Socrata JSON export), built with
 Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 
+> Deploy: `deploy.sql` (single idempotent entry point, see How to run).
+>
 > Status: Part 1 (medallion, orchestration, DQ, alerts, cost, Iceberg, sharing,
 > Streamlit) and Part 2 (Semantic View, Cortex Agent, chat) implemented and
 > tested. Open items are tracked in `docs/requirements_validation.md`
@@ -12,13 +14,13 @@ Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 
 ## Architecture at a glance
 
-| Layer     | Objects                                                                       | Format                                | Refresh                                 |
-| --------- | ----------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------- |
-| Landing   | `RAW.EV_LANDING` (internal stage)                                             | JSON files                            | —                                       |
-| Bronze    | `BRONZE.EV_SOURCE_FILES`, `BRONZE.EV_SOURCE_ROWS`, `BRONZE.SP_INGEST_SOCRATA` | Native                                | Snowpark procedure, idempotent per file |
-| Silver    | `SILVER.EV_VEHICLE`, `SILVER.EV_VEHICLE_UTILITY`                              | Iceberg on GCS (`EV_GCS_ICEBERG_VOL`) | Dynamic Table, `INCREMENTAL`            |
-| Silver DQ | `SILVER.EV_QUARANTINE`, `GOVERNANCE.DQ_RULES`                                 | Native                                | Dynamic Table, `INCREMENTAL`            |
-| Gold      | `DIM_MODEL`, `DIM_GEOGRAPHY`, `DIM_UTILITY`, `DIM_SNAPSHOT`, `FACT_EV_REGISTRATION`, `BRIDGE_REGISTRATION_UTILITY`, `FACT_AGG_MODEL_CITY` + views | Native | dbt → Dynamic Table, `INCREMENTAL` |
+| Layer     | Objects                                                                                                                                           | Format                                | Refresh                                 |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------- |
+| Landing   | `RAW.EV_LANDING` (internal stage)                                                                                                                 | JSON files                            | —                                       |
+| Bronze    | `BRONZE.EV_SOURCE_FILES`, `BRONZE.EV_SOURCE_ROWS`, `BRONZE.SP_INGEST_SOCRATA`                                                                     | Native                                | Snowpark procedure, idempotent per file |
+| Silver    | `SILVER.EV_VEHICLE`, `SILVER.EV_VEHICLE_UTILITY`                                                                                                  | Iceberg on GCS (`EV_GCS_ICEBERG_VOL`) | Dynamic Table, `INCREMENTAL`            |
+| Silver DQ | `SILVER.EV_QUARANTINE`, `GOVERNANCE.DQ_RULES`                                                                                                     | Native                                | Dynamic Table, `INCREMENTAL`            |
+| Gold      | `DIM_MODEL`, `DIM_GEOGRAPHY`, `DIM_UTILITY`, `DIM_SNAPSHOT`, `FACT_EV_REGISTRATION`, `BRIDGE_REGISTRATION_UTILITY`, `FACT_AGG_MODEL_CITY` + views | Native                                | dbt → Dynamic Table, `INCREMENTAL`      |
 
 Key decisions (details and trade-offs in `docs/cortex_code_journey/`):
 
@@ -45,36 +47,75 @@ docs/cortex_code_journey/    daily log: prompts, decisions, trade-offs
 
 Prerequisites:
 
-1. Snowflake account (Enterprise or higher) with the `COMPUTE_WH` warehouse.
+1. Snowflake account (Enterprise or higher) and a user with `ACCOUNTADMIN`.
 2. GCS bucket `ev-demo-iceberg` (region `us-west1`, Standard class, uniform
    access, versioning on) and a custom IAM role with `storage.buckets.get` and
-   `storage.objects.{create,delete,get,list}` granted on the bucket to the
-   Snowflake service account shown by `DESC EXTERNAL VOLUME`.
-3. This repository opened as a Git workspace named `medallion-ev` (the
-   ingestion step copies `Source/` from the workspace into the stage).
+   `storage.objects.{create,delete,get,list}`. Several accounts can share the
+   bucket: each Iceberg table writes to its own `<BASE_LOCATION>.<random>/` folder.
+3. This repository opened as a Git workspace named `medallion-ev` (another name:
+   set `workspace` in `deploy.sql`).
 
-Run the scripts in order:
+Deploy (one statement, idempotent; re-running on a ready account changes nothing):
 
-| #   | Script                           | Role                           | What it does                                                                   |
-| --- | -------------------------------- | ------------------------------ | ------------------------------------------------------------------------------ |
-| 1   | `sql/00_setup.sql`               | `ACCOUNTADMIN` → `EV_ENGINEER` | Roles, database, schemas, Time Travel per layer, resource monitor, tags        |
-| 2   | `sql/01_external_volume_gcs.sql` | `ACCOUNTADMIN`                 | External volume on GCS + verification                                          |
-| 3   | `sql/02_bronze.sql`              | `EV_ENGINEER`                  | Stage, file format, Bronze tables, Snowpark ingestion procedure and first load |
-| 4   | `sql/03_silver.sql`              | `EV_ENGINEER`                  | Silver Dynamic Iceberg Tables, DQ rules catalog and quarantine                 |
-| 5   | `dbt build --project-dir dbt_ev` | `EV_ENGINEER` (profile)        | Gold star schema + aggregated fact as incremental Dynamic Tables, 23 tests (20 generic + 3 singular) |
-| 6   | `sql/04_orchestration.sql`       | `EV_ENGINEER`                  | Upload event (stage AUTO_REFRESH + stream) and Task DAG with finalizer         |
-| 7   | `sql/05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS` |
-| 8   | `sql/06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`       |
-| 9   | `sql/07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, Cortex AI, transfer, storage)|
-| 10  | `sql/08_share.sql`               | `EV_ENGINEER` → `ACCOUNTADMIN` | Secure share views without vehicle ids (salted `vehicle_key`) + Gold share + private listing with cross-region auto-fulfillment (DW49088) |
-| 11  | `sql/09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE` |
-| 12  | `dbt build --select v_fact_registration_sv` + `sql/10_semantic.sql` | `EV_ENGINEER` | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries) |
-| 13  | `sql/11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT` (tools: Cortex Analyst over the Semantic View, `data_to_chart`); `USAGE` to `EV_ANALYST` |
-| 14  | `ev_insights_app/` (Workspace **Run**) | `SYSADMIN` (inherits `EV_ENGINEER`) | Streamlit app: "Ask (AI)" chat + 6 dashboard tabs (6 = Data quality), live load/reset buttons (tab 1) |
+```sql
+EXECUTE IMMEDIATE FROM 'snow://workspace/USER$.PUBLIC."medallion-ev"/versions/live/deploy.sql';
+```
 
-All scripts are re-runnable: tables use `IF NOT EXISTS`, the ingestion
-procedure skips files already loaded, and Dynamic Tables use `CREATE OR ALTER`
-(no reinitialization when the definition is unchanged).
+Before the first run in a new account, review the config block at the top of
+`deploy.sql` (warehouse, alert email, listing consumer, GCS URL, credit price...).
+Empty values are derived at run time (e.g. `admin_user` = the deploying user,
+`alert_email` = that user's email). The effective values are stored in
+`OPS.DEPLOY_CONFIG`.
+
+The run stops with an explicit error when a manual step is missing; fix it and
+resume from that step with `USING (start_step => '<nn>')`
+(`USING (only_step => '<nn>')` runs one step, `DRY_RUN = TRUE` shows the SQL):
+
+| Step | Manual action                                                                                                        |
+| ---- | -------------------------------------------------------------------------------------------------------------------- |
+| `01` | Grant the custom IAM role on the bucket to `STORAGE_GCP_SERVICE_ACCOUNT` (`DESC EXTERNAL VOLUME EV_GCS_ICEBERG_VOL`) |
+| `06` | Verify the alert email in Snowsight (user menu > Settings > Email)                                                   |
+| `08` | Cross-region listing: auto-fulfillment enabled by ORGADMIN, or `enable_auto_fulfillment = 'Y'` in `deploy.sql`       |
+
+Steps (`sql/`, run by `deploy.sql` in this order; each file is a Jinja template
+that receives the config through `USING`):
+
+| #     | Script                       | Role                           | What it does                                                                                                                 |
+| ----- | ---------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `00`  | `00_setup.sql`               | `ACCOUNTADMIN` → `EV_ENGINEER` | Roles, warehouse, database, schemas, Time Travel per layer, resource monitor, Cortex cross-region, tags, `OPS.DEPLOY_CONFIG` |
+| `01`  | `01_external_volume_gcs.sql` | `ACCOUNTADMIN`                 | External volume on GCS + URL and access verification                                                                         |
+| `02`  | `02_bronze.sql`              | `EV_ENGINEER`                  | Stage, file format, Bronze tables, Snowpark ingestion procedure and January load                                             |
+| `03`  | `03_silver.sql`              | `EV_ENGINEER`                  | Silver Dynamic Iceberg Tables, DQ rules catalog and quarantine                                                               |
+| `03b` | `03b_gold_dbt.sql`           | `EV_ENGINEER`                  | dbt project object `GOLD.DBT_EV` (from `dbt_ev/`) + build: Gold star schema, aggregated fact, views, 23 tests                |
+| `04`  | `04_orchestration.sql`       | `EV_ENGINEER`                  | Upload event (stage AUTO_REFRESH on AWS + stream) and Task DAG with finalizer                                                |
+| `05`  | `05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS`                                               |
+| `06`  | `06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`                                                     |
+| `07`  | `07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, Cortex AI, transfer, storage)                                   |
+| `08`  | `08_share.sql`               | `EV_ENGINEER` → `ACCOUNTADMIN` | Secure share views (salted `vehicle_key`) + Gold shares + private listings (drafts) to `listing_consumer`                    |
+| `09`  | `09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE`                                             |
+| `10`  | `10_semantic.sql`            | `EV_ENGINEER`                  | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries)                                    |
+| `11`  | `11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT`; `USAGE` to `EV_ANALYST`                                                                |
+| `12`  | `12_streamlit_app.sql`       | `EV_ENGINEER`                  | Streamlit app `SEMANTIC.EV_INSIGHTS_APP` (container runtime) from `ev_insights_app/`                                         |
+| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()`                                     |
+
+The deploy ends with the readiness check (one row per check, PASS / WARN / FAIL:
+snapshots, reconciliation, last DAG run, March staged, tasks, Dynamic Tables,
+alert, Iceberg volume, Semantic View + agent, app, listings). Before a demo:
+`CALL EV_DEMO.OPS.SP_DEMO_READINESS();` (as `ACCOUNTADMIN` to include listings).
+
+Idempotency: tables, stages and shares use `IF NOT EXISTS`; Dynamic Tables and
+tasks use `CREATE OR ALTER` (no reinitialization when unchanged); views,
+procedures, agent, Semantic View and app use `CREATE OR REPLACE`; rules and
+config use `MERGE`; source files are copied only when missing (no spurious
+upload event); the ingestion procedure skips files already loaded; existing
+listings keep their manifest and state unless `update_listings = 'Y'`.
+Top-level scripting blocks never use `RETURN`: under `EXECUTE IMMEDIATE FROM`
+it ends the whole file.
+
+Outside the deploy: the Workspace **Run** preview of the app uses
+`ev_insights_app/snowflake.yml` (same app name `EV_INSIGHTS_APP`); dbt can also
+run in the Workspace (`dbt_ev/`, warehouse from the session). Iceberg files of a
+dropped `EV_DEMO` stay in the bucket until removed in GCS.
 
 Monthly load: put the new export under `@EV_DEMO.RAW.EV_LANDING/ev_population/`.
 The upload event reaches `RAW.EV_LANDING_FILES_STREAM` in ~1–2.5 min and triggers
@@ -114,13 +155,13 @@ Dynamic Tables with GEOGRAPHY columns are full-refresh only.
 
 ## Tests
 
-| File                                      | Purpose                                                                                                    |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `tests/test_bronze_silver_validation.sql` | Read-only acceptance checks (inventory, refresh modes, reconciliation, keys, Iceberg location, RBAC, cost) |
-| `tests/test_incremental_monthly_load.sql` | Proves a new monthly file is processed incrementally end to end (Bronze → Silver → Gold)                    |
-| `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation        |
-| `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                    |
-| `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                |
+| File                                      | Purpose                                                                                                                                                                                    |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tests/test_bronze_silver_validation.sql` | Read-only acceptance checks (inventory, refresh modes, reconciliation, keys, Iceberg location, RBAC, cost)                                                                                 |
+| `tests/test_incremental_monthly_load.sql` | Proves a new monthly file is processed incrementally end to end (Bronze → Silver → Gold)                                                                                                   |
+| `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation                                                                                         |
+| `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                                                                                                    |
+| `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                                                                                                |
 | `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 7 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
-| `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 12 new questions (PT/EN, with traps) → runs the generated SQL and compares with a reference query on Gold |
-| `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, out-of-scope) |
+| `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 12 new questions (PT/EN, with traps) → runs the generated SQL and compares with a reference query on Gold                                                         |
+| `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, out-of-scope)                 |
