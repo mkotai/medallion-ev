@@ -1,3 +1,4 @@
+--!jinja
 -- =============================================================================
 -- sql/07_cost_views.sql
 -- Cost observability for the EV demo (schema OPS). Credits -> USD via
@@ -8,10 +9,11 @@
 -- QUERY_ATTRIBUTION_HISTORY and WAREHOUSE_METERING_HISTORY.credits_attributed_*
 -- return no rows/NULL, so per-workload warehouse cost is not available.
 -- Roles: ACCOUNTADMIN (USAGE_VIEWER grant, see 00_setup.sql), then EV_ENGINEER.
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 1. Parameters

@@ -1,6 +1,8 @@
+--!jinja
 -- =============================================================================
 -- 03_silver.sql — Silver layer: typed Dynamic Iceberg Tables (INCREMENTAL)
 -- Role: EV_ENGINEER (owner). Idempotent: Dynamic Tables use CREATE OR ALTER,
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- so re-running with an unchanged definition does not reinitialize them
 -- (verified 2026-12-12 on DYNAMIC ICEBERG TABLE); a definition/column change
 -- triggers one reinitialization. CREATE OR REPLACE would always reinitialize.
@@ -8,7 +10,7 @@
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 6. Silver typed table: DYNAMIC ICEBERG TABLE on customer GCS
@@ -77,7 +79,7 @@ CREATE OR ALTER DYNAMIC ICEBERG TABLE EV_DEMO.SILVER.EV_VEHICLE (
   snapshot_date_source  STRING        COMMENT 'META_PERIOD_OF_TIME | FALLBACK_ROWS_UPDATED'
 )
   TARGET_LAG = DOWNSTREAM
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   EXTERNAL_VOLUME = 'EV_GCS_ICEBERG_VOL'
   CATALOG = 'SNOWFLAKE'
   BASE_LOCATION = 'silver/ev_vehicle'
@@ -222,7 +224,7 @@ CREATE OR ALTER DYNAMIC ICEBERG TABLE EV_DEMO.SILVER.EV_VEHICLE_UTILITY (
   load_id                STRING        COMMENT 'FK to BRONZE.EV_SOURCE_FILES (lineage)'
 )
   TARGET_LAG = DOWNSTREAM
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   EXTERNAL_VOLUME = 'EV_GCS_ICEBERG_VOL'
   CATALOG = 'SNOWFLAKE'
   BASE_LOCATION = 'silver/ev_vehicle_utility'
@@ -331,7 +333,7 @@ CREATE OR ALTER DYNAMIC TABLE EV_DEMO.SILVER.EV_QUARANTINE (
   loaded_at            TIMESTAMP_LTZ COMMENT 'Bronze load time of the file'
 )
   TARGET_LAG = DOWNSTREAM
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   REFRESH_MODE = INCREMENTAL
   INITIALIZE = ON_CREATE
   COMMENT = 'Silver DQ: record x violated rule (CRITICAL excluded from EV_VEHICLE, WARNING logged)'

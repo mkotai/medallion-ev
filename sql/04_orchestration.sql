@@ -1,12 +1,14 @@
+--!jinja
 -- =============================================================================
 -- sql/04_orchestration.sql
 -- Event-driven orchestration: landing-stage upload -> Task DAG
 --   (ingest -> refresh Silver/Gold leaves -> finalizer).
 -- Role: EV_ENGINEER. Re-runnable.
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 1. Upload event: directory table AUTO_REFRESH + stream on the stage
@@ -64,7 +66,7 @@ COMMENT = 'One row per Task DAG run, written by OPS.T_FINALIZE.';
 ALTER TASK IF EXISTS EV_DEMO.OPS.T_INGEST SUSPEND;
 
 CREATE OR ALTER TASK EV_DEMO.OPS.T_INGEST
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   OVERLAP_POLICY = NO_OVERLAP
   SUSPEND_TASK_AFTER_NUM_FAILURES = 3
   TASK_AUTO_RETRY_ATTEMPTS = 1
@@ -89,7 +91,7 @@ BEGIN
 END;
 
 CREATE OR ALTER TASK EV_DEMO.OPS.T_REFRESH_SILVER
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   USER_TASK_TIMEOUT_MS = 1800000
   COMMENT = 'Refresh Silver leaf (quarantine); EV_VEHICLE refreshes upstream as needed.'
   AFTER EV_DEMO.OPS.T_INGEST
@@ -98,7 +100,7 @@ AS
   ALTER DYNAMIC TABLE EV_DEMO.SILVER.EV_QUARANTINE REFRESH;
 
 CREATE OR ALTER TASK EV_DEMO.OPS.T_REFRESH_GOLD
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   USER_TASK_TIMEOUT_MS = 1800000
   COMMENT = 'Refresh the 7 Gold leaves (dbt Dynamic Tables); Silver refreshes upstream as needed.'
   AFTER EV_DEMO.OPS.T_INGEST
@@ -115,7 +117,7 @@ BEGIN
 END;
 
 CREATE OR ALTER TASK EV_DEMO.OPS.T_FINALIZE
-  WAREHOUSE = COMPUTE_WH
+  WAREHOUSE = {{ warehouse }}
   USER_TASK_TIMEOUT_MS = 600000
   COMMENT = 'Finalizer: reconcile Bronze/Silver/Gold, log the run, fail on mismatch.'
   FINALIZE = EV_DEMO.OPS.T_INGEST

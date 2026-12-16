@@ -1,3 +1,4 @@
+--!jinja
 -- =============================================================================
 -- sql/11_agent.sql
 -- Cortex Agent for business users (Part 2): Cortex Analyst over the Semantic View
@@ -6,10 +7,11 @@
 -- The Semantic View carries the SQL rules (semi-additive snapshots, proxies, utility
 -- names); the agent instructions carry the answer rules (month used, caveats).
 -- Role: EV_ENGINEER. Re-runnable.
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 CREATE OR REPLACE AGENT EV_DEMO.SEMANTIC.EV_ASSISTANT
   COMMENT = 'Business assistant for the Washington State EV population (Gold layer via Semantic View).'
@@ -74,7 +76,7 @@ CREATE OR REPLACE AGENT EV_DEMO.SEMANTIC.EV_ASSISTANT
       semantic_view: "EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV"
       execution_environment:
         type: "warehouse"
-        warehouse: "COMPUTE_WH"
+        warehouse: "{{ warehouse }}"
   $$;
 
 -- Business users chat through EV_ANALYST (USAGE on the agent + SELECT on the Semantic View, sql/10)

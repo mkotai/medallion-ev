@@ -1,3 +1,4 @@
+--!jinja
 -- =============================================================================
 -- sql/05_dq_monitoring.sql
 -- Continuous data quality with Data Metric Functions (DMFs) + expectations.
@@ -6,10 +7,11 @@
 -- no fixed-interval cost. DMF compute is serverless (outside EV_DEMO_RM).
 -- Results: SNOWFLAKE.LOCAL.DATA_QUALITY_MONITORING_RESULTS -> OPS.V_DQ_RESULTS.
 -- Role: EV_ENGINEER. Re-runnable (drops existing associations before adding).
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 1. Custom DMFs (GOVERNANCE)

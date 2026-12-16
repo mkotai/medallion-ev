@@ -1,3 +1,4 @@
+--!jinja
 -- =============================================================================
 -- sql/10_semantic.sql
 -- Semantic View over Gold for Cortex Analyst / Cortex Agent (Part 2).
@@ -7,10 +8,11 @@
 --   Utility is a filter column (utility_names), not a joined table: a bridge (M2M) path
 --   cannot be combined with semi-additive metrics and would multiply vehicles.
 -- Role: EV_ENGINEER. Re-runnable.
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
   TABLES (

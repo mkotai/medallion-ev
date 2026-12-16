@@ -1,3 +1,4 @@
+--!jinja
 -- =============================================================================
 -- sql/09_demo_controls.sql
 -- Demo controls for the Streamlit app (tab 1): live load of March/2023 and reset.
@@ -8,10 +9,11 @@
 --                               Silver/Gold leaves (incremental) back to Jan + Feb.
 -- Both are owner's rights (EV_ENGINEER) and only touch snapshot 2023-03-31.
 -- Role: EV_ENGINEER. Re-runnable.
+-- Run through deploy.sql (Jinja template: values come from its config block).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 1. Staging stage (outside EV_LANDING: the landing stream watches the whole stage)

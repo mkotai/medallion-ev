@@ -1,10 +1,12 @@
+--!jinja
 -- =============================================================================
 -- 02_bronze.sql — Landing (stage + file format) and Bronze ingestion (Snowpark)
 -- Role: EV_ENGINEER (owner). Idempotent.
+-- Run through deploy.sql (Jinja template: warehouse, workspace).
 -- =============================================================================
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
-USE WAREHOUSE COMPUTE_WH;
+USE WAREHOUSE {{ warehouse }};
 
 -- -----------------------------------------------------------------------------
 -- 1. File format + internal stage
@@ -30,12 +32,25 @@ CREATE STAGE IF NOT EXISTS EV_DEMO.RAW.EV_LANDING
 -- 2. Workspace (Git-versioned Source/) -> stage
 --    COPY FILES is server-side: no download/upload through the client.
 --    Prefix ev_population/ allows multiple datasets in one landing stage.
+--    Copied only when missing: re-copying would raise an upload event on the
+--    landing stream (04_orchestration) and start the Task DAG for nothing.
 -- -----------------------------------------------------------------------------
-COPY FILES INTO @EV_DEMO.RAW.EV_LANDING/ev_population/
-  FROM 'snow://workspace/USER$.PUBLIC."medallion-ev"/versions/live/Source/'
-  FILES = ('ElectricVehiclePopulationData.json');
-
 ALTER STAGE EV_DEMO.RAW.EV_LANDING REFRESH;
+
+BEGIN
+  LET n NUMBER := (
+    SELECT COUNT(*) FROM DIRECTORY(@EV_DEMO.RAW.EV_LANDING)
+    WHERE relative_path = 'ev_population/ElectricVehiclePopulationData.json'
+  );
+  IF (n = 0) THEN
+    COPY FILES INTO @EV_DEMO.RAW.EV_LANDING/ev_population/
+      FROM 'snow://workspace/{{ workspace }}/versions/live/Source/'
+      FILES = ('ElectricVehiclePopulationData.json');
+    ALTER STAGE EV_DEMO.RAW.EV_LANDING REFRESH;
+    RETURN 'January file copied to the landing stage';
+  END IF;
+  RETURN 'January file already in the landing stage';
+END;
 
 SELECT relative_path, size, md5, last_modified
 FROM DIRECTORY(@EV_DEMO.RAW.EV_LANDING);
