@@ -27,8 +27,8 @@
 {% set cfg = {
   'workspace':               'USER$.PUBLIC."medallion-ev"',
   'warehouse':               'COMPUTE_WH',
-  'admin_user':              '',
-  'alert_email':             '',
+  'admin_user':              'marlon.kotai',
+  'alert_email':             'marlon.kotai@gmail.com',
   'credit_quota':            '20',
   'credit_price_usd':        '3.00',
   'cortex_cross_region':     'ANY_REGION',
