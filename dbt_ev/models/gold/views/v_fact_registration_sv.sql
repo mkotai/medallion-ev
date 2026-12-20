@@ -1,6 +1,8 @@
 -- Semantic View base: fact grain (vehicle x snapshot) + utilities as a filter column.
 -- Utility is a many-to-many attribute (bridge); flattening it to text keeps one row per
 -- vehicle x snapshot, so filtering by utility never multiplies vehicle counts.
+-- No vehicle identifier: DOL_VEHICLE_ID is used only for the join and is not exposed, so the
+-- Semantic View / Cortex Agent cannot return or look up an individual vehicle.
 WITH utilities AS (
   SELECT
     b.dol_vehicle_id,
@@ -12,7 +14,7 @@ WITH utilities AS (
 )
 
 SELECT
-  f.*,
+  f.* EXCLUDE (dol_vehicle_id),
   u.utility_names
 FROM {{ ref('fact_ev_registration') }} AS f
 LEFT JOIN utilities AS u

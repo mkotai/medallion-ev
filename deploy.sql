@@ -18,6 +18,10 @@
 --   * Email: alert_email must be verified by a user of this account (step 06).
 --   * Cross-region listing: auto-fulfillment enabled for the account (step 08;
 --     set enable_auto_fulfillment = 'Y' to let ORGADMIN enable it).
+--   * County map (optional): Get the free Marketplace listing "U.S. Census Block
+--     Group Metadata with Geometry" (GZTYZ7P39MY) as census_db (step 03c).
+--   * AI guardrails (step 14, runs before the readiness check 13): ai_budget_email
+--     must be the verified e-mail of a user of this account.
 -- =============================================================================
 
 {# ---------------------------------------------------------------------------
@@ -29,7 +33,7 @@
   'warehouse':               'COMPUTE_WH',
   'admin_user':              'marlon.kotai',
   'alert_email':             'marlon.kotai@gmail.com',
-  'credit_quota':            '20',
+  'credit_quota':            '30',
   'credit_price_usd':        '3.00',
   'cortex_cross_region':     'ANY_REGION',
   'gcs_base_url':            'gcs://ev-demo-iceberg/ev_demo/',
@@ -39,7 +43,13 @@
   'listing_consumer':        'LKFNLZD.AR06770',
   'enable_auto_fulfillment': 'N',
   'update_listings':         'N',
-  'steward':                 'EV_ENGINEER'
+  'steward':                 'EV_ENGINEER',
+  'census_db':               'U_S_CENSUS_BLOCK_GROUP_METADATA_WITH_GEOMETRY',
+  'app_idle_seconds':        '86400',
+  'ai_quota_roles':          'EV_ANALYST,EV_ENGINEER,ACCOUNTADMIN,SYSADMIN',
+  'ai_quota_monthly_credits': '100',
+  'ai_budget_monthly_credits': '100',
+  'ai_budget_email':         'marlon.kotai@gmail.com'
 } %}
 {#
   workspace               Workspace holding this repository (Source/, dbt_ev/, ev_insights_app/).
@@ -59,12 +69,23 @@
   update_listings         'Y' = push the manifest to existing listings. Caution: updating a draft
                           publishes it; the deploy unpublishes it again (state becomes UNPUBLISHED).
   steward                 VERIFIED_BY steward of the Semantic View verified queries.
+  census_db               Database created by Get of Marketplace listing GZTYZ7P39MY (county outlines
+                          for the app map). Missing database = empty table, map hidden.
+  app_idle_seconds        Idle time before the Streamlit app shuts down. Snowflake accepts 86400-604800
+                          (24 h to 7 days) for Streamlit apps; shorter values are rejected.
+  ai_quota_roles          Users granted (directly) any of these roles are in the AI quota and in the
+                          FinOps group tag (EV_DEMO.OPS.FINOPS_GROUP) summed by the AI budget.
+  ai_quota_monthly_credits Per-user monthly AI credits (AI Functions, Agents, CoWork, CoCo). Users are
+                          e-mailed at 80% and 100% and BLOCKED at 100%. Release a user manually with
+                          CALL EV_DEMO.OPS.EV_AI_QUOTA!SET_PER_USER_LIMIT(<higher>, 'MONTHLY').
+  ai_budget_monthly_credits Monthly AI credits of the whole group (budget EV_DEMO.OPS.EV_AI_BUDGET, notify only).
+  ai_budget_email         Budget and quota admin e-mail (verified). Empty = alert_email.
 #}
 
 {% set steps = [
-  '00_setup', '01_external_volume_gcs', '02_bronze', '03_silver', '03b_gold_dbt',
+  '00_setup', '01_external_volume_gcs', '02_bronze', '03_silver', '03b_gold_dbt', '03c_county_shapes',
   '04_orchestration', '05_dq_monitoring', '06_alerts', '07_cost_views', '08_share',
-  '09_demo_controls', '10_semantic', '11_agent', '12_streamlit_app', '13_demo_baseline'
+  '09_demo_controls', '10_semantic', '11_agent', '12_streamlit_app', '14_finops_guardrails', '13_demo_baseline'
 ] %}
 {% set start = start_step | default('00') %}
 {% set only = only_step | default('') %}

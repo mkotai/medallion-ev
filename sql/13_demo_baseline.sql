@@ -110,6 +110,18 @@ BEGIN
   SELECT COUNT(*) INTO :n FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
   res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'STREAMLIT_APP', 's', IFF(n = 1, 'PASS', 'FAIL'), 'd', 'SEMANTIC.EV_INSIGHTS_APP'));
 
+  -- Cost guardrails (sql/14): resource monitor, AI quota/budget, agent budget, app idle shutdown
+  BEGIN
+    CALL EV_DEMO.OPS.SP_FINOPS_GUARDRAILS();
+    SELECT COUNT(*), COUNT_IF("STATUS" = 'MISSING'), NULLIF(LISTAGG(IFF("STATUS" <> 'OK', "GUARDRAIL", NULL), ', '), '')
+      INTO :n, :m, :txt FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'COST_GUARDRAILS', 's', IFF(m > 0, 'FAIL', IFF(txt IS NULL, 'PASS', 'WARN')),
+             'd', n || ' guardrails' || COALESCE('; not OK: ' || txt, '')));
+  EXCEPTION
+    WHEN OTHER THEN
+      res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'COST_GUARDRAILS', 's', 'FAIL', 'd', 'OPS.SP_FINOPS_GUARDRAILS missing: run step 14'));
+  END;
+
   -- Sharing (listings are visible to ACCOUNTADMIN only)
   SELECT MAX(value) INTO :consumer FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'listing_consumer';
   IF (COALESCE(consumer, '') = '') THEN

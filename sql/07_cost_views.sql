@@ -195,6 +195,112 @@ CROSS JOIN (SELECT value FROM EV_DEMO.OPS.COST_PARAMS WHERE param = 'CREDIT_PRIC
 WHERE c.start_time >= DATEADD('day', -30, CURRENT_DATE())
 GROUP BY 1, 2;
 
+-- -----------------------------------------------------------------------------
+-- 9. FinOps (app tab 6): month to date + projection, cost per load, spend per user
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW EV_DEMO.OPS.V_COST_MTD
+COMMENT = 'Month-to-date credits/USD per FinOps category (account level) and linear projection to month end.'
+AS
+WITH d AS (
+  SELECT
+    CASE
+      WHEN service_type ILIKE 'SNOWFLAKE_COCO%' THEN 'Development (CoCo)'
+      WHEN service_type = 'WAREHOUSE_METERING' THEN 'Warehouse'
+      WHEN service_type = 'SNOWPARK_CONTAINER_SERVICES' THEN 'App containers (Streamlit)'
+      WHEN service_type ILIKE 'CORTEX%' OR service_type IN ('AI_SERVICES', 'SNOWFLAKE_COWORK', 'SNOWFLAKE_INTELLIGENCE')
+        THEN 'AI (solution)'
+      ELSE 'Serverless and other'
+    END AS category,
+    SUM(credits_billed) AS credits
+  FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY
+  WHERE usage_date >= DATE_TRUNC('month', CURRENT_DATE())
+  GROUP BY 1
+)
+SELECT
+  d.category,
+  IFF(d.category = 'Warehouse', 'Resource monitor EV_DEMO_RM',
+      IFF(d.category IN ('AI (solution)', 'Development (CoCo)'), 'AI quota + AI budget', 'None')) AS guardrail,
+  ROUND(d.credits, 3) AS credits_mtd,
+  ROUND(d.credits * p.value, 2) AS usd_mtd,
+  ROUND(d.credits / DAY(CURRENT_DATE()) * DAY(LAST_DAY(CURRENT_DATE())), 2) AS credits_projected,
+  ROUND(d.credits / DAY(CURRENT_DATE()) * DAY(LAST_DAY(CURRENT_DATE())) * p.value, 2) AS usd_projected
+FROM d
+CROSS JOIN (SELECT value FROM EV_DEMO.OPS.COST_PARAMS WHERE param = 'CREDIT_PRICE_USD') p;
+
+-- Warehouse: queries of the run's tasks and their children (DT refreshes);
+-- DMFs: serverless measurements in the run's hours (estimate, hourly granularity)
+CREATE OR REPLACE VIEW EV_DEMO.OPS.V_COST_PER_LOAD
+COMMENT = 'Credits/USD per Task DAG run: warehouse (task queries) + DMF measurements around the run (estimate).'
+AS
+WITH tq AS (
+  SELECT graph_run_group_id, query_id
+  FROM SNOWFLAKE.ACCOUNT_USAGE.TASK_HISTORY
+  WHERE database_name = 'EV_DEMO' AND query_id IS NOT NULL
+),
+wh AS (
+  SELECT tq.graph_run_group_id, SUM(q.credits_attributed_compute + COALESCE(q.credits_used_query_acceleration, 0)) AS credits
+  FROM tq
+  JOIN SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY q
+    ON q.root_query_id = tq.query_id OR q.query_id = tq.query_id
+  GROUP BY 1
+),
+dmf AS (
+  SELECT r.graph_run_group_id, SUM(d.credits_used) AS credits
+  FROM EV_DEMO.OPS.PIPELINE_RUNS r
+  JOIN SNOWFLAKE.ACCOUNT_USAGE.DATA_QUALITY_MONITORING_USAGE_HISTORY d
+    ON d.database_name = 'EV_DEMO'
+   AND d.start_time >= DATE_TRUNC('hour', r.started_at)
+   AND d.start_time < DATEADD('hour', 2, DATE_TRUNC('hour', r.finished_at))
+  GROUP BY 1
+)
+SELECT
+  r.started_at, r.status, r.files_loaded, r.bronze_rows,
+  ROUND(COALESCE(wh.credits, 0), 4) AS warehouse_credits,
+  ROUND(COALESCE(dmf.credits, 0), 4) AS dmf_credits,
+  ROUND(COALESCE(wh.credits, 0) + COALESCE(dmf.credits, 0), 4) AS total_credits,
+  ROUND((COALESCE(wh.credits, 0) + COALESCE(dmf.credits, 0)) * p.value, 2) AS usd
+FROM EV_DEMO.OPS.PIPELINE_RUNS r
+LEFT JOIN wh USING (graph_run_group_id)
+LEFT JOIN dmf USING (graph_run_group_id)
+CROSS JOIN (SELECT value FROM EV_DEMO.OPS.COST_PARAMS WHERE param = 'CREDIT_PRICE_USD') p;
+
+-- App queries and agent calls run as Snowflake-managed STPLATSTREAMLIT* service users:
+-- grouped as the app (they cannot be tagged or named in a quota)
+CREATE OR REPLACE VIEW EV_DEMO.OPS.V_COST_BY_USER
+COMMENT = 'Monthly credits/USD per user and category (warehouse, AI, CoCo as development), last 3 months.'
+AS
+WITH u AS (
+  SELECT start_time::TIMESTAMP_LTZ AS t, user_name, 'Warehouse' AS category, credits_attributed_compute AS credits
+  FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY
+  UNION ALL
+  SELECT usage_time::TIMESTAMP_LTZ, user_name, 'Development (CoCo)', token_credits
+  FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWFLAKE_COCO_USAGE_HISTORY
+  UNION ALL
+  SELECT start_time::TIMESTAMP_LTZ, user_name, 'AI - Cortex Agent', token_credits
+  FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY
+  UNION ALL
+  SELECT start_time::TIMESTAMP_LTZ, user_name, 'AI - CoWork', token_credits
+  FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWFLAKE_COWORK_USAGE_HISTORY
+  UNION ALL
+  -- Only USER_ID in this view (ACCOUNT_USAGE.USERS is not granted to EV_ENGINEER)
+  SELECT start_time::TIMESTAMP_LTZ, 'user_id ' || user_id, 'AI - AI Functions', credits
+  FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AI_FUNCTIONS_USAGE_HISTORY
+)
+SELECT
+  DATE_TRUNC('month', u.t)::DATE AS usage_month,
+  CASE
+    WHEN u.user_name ILIKE 'STPLATSTREAMLIT%' THEN 'EV_INSIGHTS_APP (service users)'
+    WHEN u.user_name = 'SYSTEM' THEN 'Pipeline (SYSTEM: tasks, DTs)'
+    ELSE COALESCE(u.user_name, '(unknown)')
+  END AS user_group,
+  u.category,
+  ROUND(SUM(COALESCE(u.credits, 0)), 3) AS credits,
+  ROUND(SUM(COALESCE(u.credits, 0)) * MAX(p.value), 2) AS usd
+FROM u
+CROSS JOIN (SELECT value FROM EV_DEMO.OPS.COST_PARAMS WHERE param = 'CREDIT_PRICE_USD') p
+WHERE u.t >= DATEADD('month', -2, DATE_TRUNC('month', CURRENT_DATE()))
+GROUP BY 1, 2, 3;
+
 SELECT * FROM EV_DEMO.OPS.V_COST_SUMMARY ORDER BY kind, usd DESC NULLS LAST, amount DESC;
 SELECT item, SUM(requests) AS requests, SUM(credits) AS credits, SUM(usd) AS usd
 FROM EV_DEMO.OPS.V_COST_CORTEX_AI GROUP BY 1 ORDER BY usd DESC;

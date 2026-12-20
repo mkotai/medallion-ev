@@ -36,6 +36,10 @@ CREATE OR REPLACE AGENT EV_DEMO.SEMANTIC.EV_ASSISTANT
       it and offer the closest question the data can answer. After EV_Analyst returns a
       ranking, a comparison across counties, makes or models, or a trend across snapshots or
       model years with more than two rows, call data_to_chart to add one simple chart.
+      Privacy: answer only with aggregated data (counts, shares, averages by group). Never
+      return, list or look up individual vehicles or vehicle identifiers (DOL vehicle ID, VIN,
+      license plate). If asked, say that individual vehicle records are not available in the
+      AI assistant and offer the aggregated view (for example vehicles by model and ZIP code).
     response: >-
       Answer in the language of the question (Portuguese or English), in a short executive
       style: lead with the number or ranking, then at most three supporting bullets.

@@ -69,9 +69,8 @@ models:
     description: >-
       Semantic View base. fact_ev_registration grain (vehicle x snapshot) plus utility_names,
       the vehicle's electric utilities as text, used only as a filter (no bridge join in the SV).
-    tests:
-      - unique_combination:
-          columns: [dol_vehicle_id, snapshot_date]
+      DOL_VEHICLE_ID is not exposed (AI must not identify individual vehicles); the grain is
+      tested on fact_ev_registration, joined 1:1 on its key.
   - name: v_dim_city
     description: City rollup of dim_geography.
     columns:

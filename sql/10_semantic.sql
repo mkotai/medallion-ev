@@ -17,7 +17,6 @@ USE WAREHOUSE {{ warehouse }};
 CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
   TABLES (
     registrations AS EV_DEMO.GOLD.V_FACT_REGISTRATION_SV
-      PRIMARY KEY (dol_vehicle_id, snapshot_date)
       WITH SYNONYMS = ('EV registrations', 'electric vehicles', 'registros de veículos elétricos', 'frota de EVs')
       COMMENT = 'One row per electric vehicle registered in a monthly snapshot of the Washington State DOL EV population dataset.',
     models AS EV_DEMO.GOLD.DIM_MODEL
@@ -89,7 +88,7 @@ CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
   METRICS (
     registrations.registered_vehicles
       NON ADDITIVE BY (snapshots.snapshot_date ASC NULLS LAST)
-      AS COUNT(dol_vehicle_id)
+      AS COUNT(*)
       WITH SYNONYMS = ('number of EVs', 'EV count', 'registrations', 'fleet size', 'quantidade de veículos', 'número de EVs', 'frota')
       COMMENT = 'Electric vehicles registered in a snapshot. Semi-additive: sums across models and places, never across snapshots; without a snapshot filter it is the latest snapshot.',
     registrations.bev_vehicles
@@ -99,7 +98,7 @@ CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
       COMMENT = 'Battery electric vehicles registered in a snapshot (semi-additive like registered_vehicles).',
     registrations.phev_vehicles
       NON ADDITIVE BY (snapshots.snapshot_date ASC NULLS LAST)
-      AS COUNT(dol_vehicle_id) - SUM(registrations.is_bev)
+      AS COUNT(*) - SUM(registrations.is_bev)
       WITH SYNONYMS = ('plug-in hybrids', 'PHEVs', 'híbridos plug-in')
       COMMENT = 'Plug-in hybrid electric vehicles registered in a snapshot (semi-additive).',
     registrations.cafv_eligible_vehicles
@@ -108,17 +107,17 @@ CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
       COMMENT = 'Vehicles eligible for Clean Alternative Fuel Vehicle incentives in a snapshot (semi-additive).',
     registrations.bev_share_pct
       NON ADDITIVE BY (snapshots.snapshot_date ASC NULLS LAST)
-      AS ROUND(100 * SUM(registrations.is_bev) / NULLIF(COUNT(dol_vehicle_id), 0), 1)
+      AS ROUND(100 * SUM(registrations.is_bev) / NULLIF(COUNT(*), 0), 1)
       WITH SYNONYMS = ('BEV penetration', 'BEV mix', 'participação BEV', 'penetração por tipo')
       COMMENT = 'Percent of EVs that are BEV within the selected group. Market penetration is measured within the EV fleet (the dataset has no non-EV vehicles). Group or filter by snapshot.',
     registrations.cafv_eligible_pct
       NON ADDITIVE BY (snapshots.snapshot_date ASC NULLS LAST)
-      AS ROUND(100 * SUM(registrations.is_cafv_eligible) / NULLIF(COUNT(dol_vehicle_id), 0), 1)
+      AS ROUND(100 * SUM(registrations.is_cafv_eligible) / NULLIF(COUNT(*), 0), 1)
       WITH SYNONYMS = ('CAFV eligibility rate', 'percent eligible for incentives', '% elegível CAFV')
       COMMENT = 'Percent of EVs eligible for CAFV incentives, over all EVs (vehicles with unknown eligibility count as not eligible). Group or filter by snapshot.',
     registrations.cafv_researched_pct
       NON ADDITIVE BY (snapshots.snapshot_date ASC NULLS LAST)
-      AS ROUND(100 * SUM(registrations.is_cafv_researched) / NULLIF(COUNT(dol_vehicle_id), 0), 1)
+      AS ROUND(100 * SUM(registrations.is_cafv_researched) / NULLIF(COUNT(*), 0), 1)
       COMMENT = 'Percent of EVs whose CAFV eligibility was researched; report it with cafv_eligible_pct.',
     registrations.avg_electric_range_mi
       NON ADDITIVE BY (snapshots.snapshot_date ASC NULLS LAST)
@@ -132,7 +131,7 @@ CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
       COMMENT = 'Average base MSRP in USD over vehicles with known MSRP only (~3% of the fleet, mostly 2016-2019 models): always mention the small sample.'
   )
   COMMENT = 'Washington State EV population (DOL, monthly snapshots) for business questions: adoption, BEV vs PHEV mix, makes/models, geography, CAFV eligibility, range and price.'
-  AI_SQL_GENERATION 'Vehicle counts (registered_vehicles, bev_vehicles, phev_vehicles, cafv_eligible_vehicles) are monthly snapshot counts: never sum them across snapshot_date. When the question has no period, use the latest snapshot_date and say which month was used. "Region" means county. "Market share" or "market penetration" is the share within the EV fleet, because the dataset has no non-EV vehicles: compute it as the group count divided by the total EV count of the same snapshot (and same region when comparing by region). The dataset has no registration date and all snapshots are in the same year (2023), so never compare snapshot years: answer "YoY growth" (crescimento ano a ano) with vehicles of the latest snapshot by model_year and the year-over-year change between consecutive model years, plus month-over-month change across snapshots, and state that model year is a proxy. There are no demographics: use county, city, legislative_district or census_tract_2020 as the closest proxy and say so. Filter utilities only with utility_names ILIKE on the official name (popular names such as Seattle City Light or Tacoma Power map to CITY OF SEATTLE / CITY OF TACOMA, see the utility_names description). Price (base MSRP) is known for only ~3% of vehicles, mostly 2016-2019 models: whenever price is used, say how many models and vehicles the answer is based on and that it is not representative of the fleet. "Good", "medium-high" or "high" range (boa autonomia, autonomia média-alta) means avg_electric_range_mi >= 150 miles per model; for "best price with good range" rank models with known MSRP and that range by lowest average MSRP. Answer in the language of the question.'
+  AI_SQL_GENERATION 'Vehicle counts (registered_vehicles, bev_vehicles, phev_vehicles, cafv_eligible_vehicles) are monthly snapshot counts: never sum them across snapshot_date. When the question has no period, use the latest snapshot_date and say which month was used. "Region" means county. "Market share" or "market penetration" is the share within the EV fleet, because the dataset has no non-EV vehicles: compute it as the group count divided by the total EV count of the same snapshot (and same region when comparing by region). The dataset has no registration date and all snapshots are in the same year (2023), so never compare snapshot years: answer "YoY growth" (crescimento ano a ano) with vehicles of the latest snapshot by model_year and the year-over-year change between consecutive model years, plus month-over-month change across snapshots, and state that model year is a proxy. There are no demographics: use county, city, legislative_district or census_tract_2020 as the closest proxy and say so. Filter utilities only with utility_names ILIKE on the official name (popular names such as Seattle City Light or Tacoma Power map to CITY OF SEATTLE / CITY OF TACOMA, see the utility_names description). Price (base MSRP) is known for only ~3% of vehicles, mostly 2016-2019 models: whenever price is used, say how many models and vehicles the answer is based on and that it is not representative of the fleet. "Good", "medium-high" or "high" range (boa autonomia, autonomia média-alta) means avg_electric_range_mi >= 150 miles per model; for "best price with good range" rank models with known MSRP and that range by lowest average MSRP. Privacy: always aggregate with GROUP BY and a vehicle count; never return one row per vehicle, never list or look up individual vehicles (the data has no vehicle identifier), and never filter down to a single vehicle. If asked for an identifier or a list of individual vehicles, answer with the aggregated counts instead. Answer in the language of the question.'
   -- Verified queries (7.3): the 6 PDF reference questions + business follow-ups; each was run on the
   -- physical tables and checked against the app before being stored in logical form.
   AI_VERIFIED_QUERIES (
@@ -141,7 +140,7 @@ CREATE OR REPLACE SEMANTIC VIEW EV_DEMO.SEMANTIC.EV_REGISTRATIONS_SV
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT m.model_year, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT m.model_year, COUNT(*) AS registered_vehicles,
   registered_vehicles - LAG(registered_vehicles) OVER (ORDER BY m.model_year) AS yoy_change,
   ROUND(100 * yoy_change / NULLIF(LAG(registered_vehicles) OVER (ORDER BY m.model_year), 0), 1) AS yoy_growth_pct
 FROM registrations AS r JOIN models AS m ON r.model_key = m.model_key
@@ -153,7 +152,7 @@ GROUP BY m.model_year ORDER BY m.model_year'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT p.county, p.state, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT p.county, p.state, COUNT(*) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (), 1) AS share_of_ev_fleet_pct,
   ROUND(100 * COUNT_IF(m.ev_type_code = ''BEV'') / registered_vehicles, 1) AS bev_share_pct
 FROM registrations AS r JOIN places AS p ON r.geo_key = p.geo_key JOIN models AS m ON r.model_key = m.model_key
@@ -165,7 +164,7 @@ GROUP BY p.county, p.state ORDER BY registered_vehicles DESC LIMIT 10'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT r.snapshot_date, m.ev_type_code, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT r.snapshot_date, m.ev_type_code, COUNT(*) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (PARTITION BY r.snapshot_date), 1) AS share_of_ev_fleet_pct
 FROM registrations AS r JOIN models AS m ON r.model_key = m.model_key
 GROUP BY r.snapshot_date, m.ev_type_code ORDER BY r.snapshot_date, m.ev_type_code'
@@ -175,7 +174,7 @@ GROUP BY r.snapshot_date, m.ev_type_code ORDER BY r.snapshot_date, m.ev_type_cod
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT p.county, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT p.county, COUNT(*) AS registered_vehicles,
   COUNT_IF(m.make = ''TESLA'') AS tesla_vehicles,
   registered_vehicles - tesla_vehicles AS other_vehicles,
   ROUND(100 * tesla_vehicles / registered_vehicles, 1) AS tesla_share_pct
@@ -188,7 +187,7 @@ GROUP BY p.county ORDER BY registered_vehicles DESC LIMIT 10'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT r.cafv_eligibility, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT r.cafv_eligibility, COUNT(*) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (), 1) AS pct_of_evs
 FROM registrations AS r
 WHERE r.snapshot_date = (SELECT MAX(snapshot_date) FROM snapshots)
@@ -225,7 +224,7 @@ GROUP BY m.make ORDER BY ABS(mom_change) DESC LIMIT 10'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION TRUE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT r.snapshot_date, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT r.snapshot_date, COUNT(*) AS registered_vehicles,
   COUNT_IF(m.ev_type_code = ''BEV'') AS bev_vehicles, registered_vehicles - bev_vehicles AS phev_vehicles,
   registered_vehicles - LAG(registered_vehicles) OVER (ORDER BY r.snapshot_date) AS mom_change,
   ROUND(100 * mom_change / NULLIF(LAG(registered_vehicles) OVER (ORDER BY r.snapshot_date), 0), 2) AS mom_growth_pct
@@ -237,7 +236,7 @@ GROUP BY r.snapshot_date ORDER BY r.snapshot_date'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT p.county, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT p.county, COUNT(*) AS registered_vehicles,
   COUNT_IF(m.ev_type_code = ''BEV'') AS bev_vehicles, registered_vehicles - bev_vehicles AS phev_vehicles,
   ROUND(100 * bev_vehicles / registered_vehicles, 1) AS bev_share_pct,
   ROUND(100 * phev_vehicles / registered_vehicles, 1) AS phev_share_pct
@@ -277,7 +276,7 @@ ORDER BY mom_change DESC'
       VERIFIED_AT 1797181419
       ONBOARDING_QUESTION FALSE
       VERIFIED_BY '(STEWARD = {{ steward }})'
-      SQL 'SELECT p.county, COUNT(r.dol_vehicle_id) AS registered_vehicles,
+      SQL 'SELECT p.county, COUNT(*) AS registered_vehicles,
   ROUND(100 * registered_vehicles / SUM(registered_vehicles) OVER (), 2) AS share_of_ev_fleet_pct,
   IFF(RANK() OVER (ORDER BY registered_vehicles DESC) <= 10, ''TOP 10'', ''BOTTOM 10'') AS rank_group
 FROM registrations AS r JOIN places AS p ON r.geo_key = p.geo_key

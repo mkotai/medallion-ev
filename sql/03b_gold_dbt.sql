@@ -2,7 +2,7 @@
 -- =============================================================================
 -- sql/03b_gold_dbt.sql — Gold layer (dbt) as a dbt project object
 --   EV_DEMO.GOLD.DBT_EV: created from the Workspace on the first run, redeployed
---   (live version replaced) on later runs, then `dbt build` (models + 23 tests).
+--   (live version replaced) on later runs, then `dbt build` (models + 22 tests).
 --   Gold models are incremental Dynamic Tables: an unchanged definition is a
 --   no-op (on_configuration_change: apply), so re-runs do not rebuild data.
 -- Role: EV_ENGINEER. Re-runnable.

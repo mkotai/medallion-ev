@@ -1,8 +1,11 @@
 # EV_DEMO insights: adoption, territory, range/price and pipeline health.
 # Reads Gold (business tabs) and OPS/GOVERNANCE (technical tab) as the app owner role.
+import html
 import json
 import os
+from itertools import pairwise
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -11,7 +14,7 @@ st.set_page_config(page_title="EV_DEMO Insights", layout="wide")
 conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL"))
 
 MIN_RANGE_SAMPLE = 30  # min vehicles with known range for a model to be ranked
-BRT = "America/Sao_Paulo"  # GMT-3 (no DST since 2019); timestamps shown in tab 5
+BRT = "America/Sao_Paulo"  # GMT-3 (no DST since 2019); timestamps shown in tabs 5 and 7
 
 
 def numeric(df: pd.DataFrame, cols: list) -> pd.DataFrame:
@@ -84,6 +87,12 @@ def load_territory_all() -> pd.DataFrame:
 
 
 @st.cache_data(ttl="1h")
+def load_county_shapes() -> pd.DataFrame:
+    # Built by sql/03c_county_shapes.sql; empty when the census listing is not installed
+    return conn.query("SELECT county, geojson, lon, lat FROM EV_DEMO.GOLD.DIM_COUNTY_SHAPE")
+
+
+@st.cache_data(ttl="1h")
 def load_range_by_model_all() -> pd.DataFrame:
     # Model = make + model across model years
     return conn.query(
@@ -111,13 +120,12 @@ def load_msrp_models_all() -> pd.DataFrame:
                MIN(m.model_year) || '-' || MAX(m.model_year) AS model_years,
                SUM(a.msrp_known_cnt) AS vehicles_with_msrp,
                ROUND(SUM(a.msrp_sum) / NULLIF(vehicles_with_msrp, 0), 0) AS avg_msrp_usd,
-               ROUND(SUM(a.range_sum) / NULLIF(SUM(a.range_known_cnt), 0), 0) AS avg_range_mi,
-               ROUND(avg_msrp_usd / NULLIF(avg_range_mi, 0), 0) AS usd_per_mile
+               ROUND(SUM(a.range_sum) / NULLIF(SUM(a.range_known_cnt), 0), 0) AS avg_range_mi
         FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY a
         JOIN EV_DEMO.GOLD.DIM_MODEL m USING (model_key)
         GROUP BY 1, 2, 3, 4
         HAVING vehicles_with_msrp > 0
-        ORDER BY 1, usd_per_mile NULLS LAST
+        ORDER BY 1, avg_msrp_usd
         """
     )
 
@@ -205,11 +213,301 @@ def load_quarantine() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl="1h")
+# FinOps loaders read SNOWFLAKE.ACCOUNT_USAGE (slow, hours of latency anyway): cached 6 h
+FINOPS_TTL = "6h"
+FINOPS_LOADERS = {"load_cost", "load_cost_mtd", "load_cost_daily", "load_cost_by_user", "load_cost_per_load",
+                  "load_guardrails", "load_cost_ai", "load_storage", "load_transfer"}
+
+
+def clear_data_caches() -> None:
+    # After a demo load/reset: refresh tabs 1-6, keep the slow FinOps cache (ACCOUNT_USAGE would not
+    # show the new run yet anyway). "Refresh data" still clears everything.
+    for name, fn in list(globals().items()):
+        if name.startswith("load_") and name not in FINOPS_LOADERS and hasattr(fn, "clear"):
+            fn.clear()
+
+
+@st.cache_data(ttl=FINOPS_TTL)
 def load_cost() -> pd.DataFrame:
     return conn.query(
         "SELECT kind, item, under_resource_monitor, amount, unit, usd FROM EV_DEMO.OPS.V_COST_SUMMARY ORDER BY usd DESC NULLS LAST"
     )
+
+
+# ---------- Lineage tab (1): business pipeline, native + declared edges ----------
+# Native edges: SNOWFLAKE.CORE.GET_LINEAGE (VIEW LINEAGE is granted to PUBLIC). OPS objects are
+# left out: the tab shows the business pipeline only.
+LINEAGE_LAYERS = {  # schema or node -> (cluster order, cluster label)
+    "RAW": (1, "1. Landing"), "INGEST": (2, "2. Ingestion"), "BRONZE": (3, "3. Bronze"),
+    "SILVER": (4, "4. Silver (Iceberg on GCS)"), "GOLD": (5, "5. Gold (dbt)"),
+    "SEMANTIC": (6, "6. Semantic + AI"), "CONSUME": (7, "7. Consumption"), "EXTERNAL": (8, "External"),
+}
+# Edges Snowflake lineage does not capture: (source, target, source kind, target kind)
+DECLARED_EDGES = [
+    ("RAW.EV_LANDING", "RAW.EV_LANDING_FILES_STREAM", "STAGE", "STREAM"),
+    ("RAW.EV_LANDING_FILES_STREAM", "OPS.T_INGEST", "STREAM", "TASK"),
+    ("OPS.T_INGEST", "BRONZE.SP_INGEST_SOCRATA", "TASK", "PROCEDURE"),
+    ("BRONZE.SP_INGEST_SOCRATA", "BRONZE.EV_SOURCE_FILES", "PROCEDURE", "TABLE"),
+    ("BRONZE.SP_INGEST_SOCRATA", "BRONZE.EV_SOURCE_ROWS", "PROCEDURE", "TABLE"),
+    ("EV_GCS_ICEBERG_VOL", "SILVER.EV_VEHICLE", "EXTERNAL_VOLUME", "DYNAMIC_TABLE"),
+    ("EV_GCS_ICEBERG_VOL", "SILVER.EV_VEHICLE_UTILITY", "EXTERNAL_VOLUME", "DYNAMIC_TABLE"),
+    ("Marketplace: U.S. Census Block Groups", "GOLD.DIM_COUNTY_SHAPE", "MARKETPLACE", "TABLE"),
+    ("GOLD.FACT_AGG_MODEL_CITY", "SEMANTIC.EV_INSIGHTS_APP", "DYNAMIC_TABLE", "STREAMLIT"),
+    ("GOLD.DIM_COUNTY_SHAPE", "SEMANTIC.EV_INSIGHTS_APP", "TABLE", "STREAMLIT"),
+    ("SEMANTIC.EV_ASSISTANT", "SEMANTIC.EV_INSIGHTS_APP", "CORTEX_AGENT", "STREAMLIT"),
+] + [
+    (obj, "Shares: EV_DEMO_GOLD_SHARE, _V2", kind, "SHARE")
+    for obj, kind in [("GOLD.DIM_GEOGRAPHY", "DYNAMIC_TABLE"), ("GOLD.DIM_MODEL", "DYNAMIC_TABLE"),
+                      ("GOLD.DIM_SNAPSHOT", "DYNAMIC_TABLE"), ("GOLD.DIM_UTILITY", "DYNAMIC_TABLE"),
+                      ("GOLD.FACT_AGG_MODEL_CITY", "DYNAMIC_TABLE"), ("SHARE_VIEWS.V_EV_REGISTRATION", "VIEW"),
+                      ("SHARE_VIEWS.V_REGISTRATION_UTILITY", "VIEW")]
+] + [
+    ("Shares: EV_DEMO_GOLD_SHARE, _V2", "Listing: EV_DEMO_GOLD_LISTING", "SHARE", "LISTING"),
+    ("Shares: EV_DEMO_GOLD_SHARE, _V2", "Listing: EV_DEMO_GOLD_LISTING_V2", "SHARE", "LISTING"),
+]
+NODE_LAYER = {  # nodes whose layer is not their schema
+    "OPS.T_INGEST": "INGEST", "BRONZE.SP_INGEST_SOCRATA": "INGEST", "EV_GCS_ICEBERG_VOL": "EXTERNAL",
+    "Marketplace: U.S. Census Block Groups": "EXTERNAL", "SEMANTIC.EV_INSIGHTS_APP": "CONSUME",
+    "SHARE_VIEWS": "CONSUME", "Shares: EV_DEMO_GOLD_SHARE, _V2": "CONSUME",
+    "Listing: EV_DEMO_GOLD_LISTING": "CONSUME", "Listing: EV_DEMO_GOLD_LISTING_V2": "CONSUME",
+}
+KIND_COLOR = {
+    "TABLE": "#deebf7", "DYNAMIC_TABLE": "#c6dbef", "ICEBERG": "#9ecae1", "VIEW": "#e5f5e0",
+    "SEMANTIC_VIEW": "#fdd0a2", "CORTEX_AGENT": "#fdae6b", "STREAMLIT": "#fcbba1", "SHARE": "#dadaeb",
+    "LISTING": "#bcbddc", "STAGE": "#f0f0f0", "STREAM": "#f0f0f0", "TASK": "#f0f0f0", "PROCEDURE": "#f0f0f0",
+    "EXTERNAL_VOLUME": "#ffffff", "MARKETPLACE": "#ffffff",
+}
+
+
+@st.cache_data(ttl="1h")
+def load_lineage_edges() -> pd.DataFrame:
+    # Downstream from both Bronze tables + upstream from the agent, deduplicated, OPS excluded
+    return conn.query(
+        """
+        WITH e AS (
+          SELECT * FROM TABLE(SNOWFLAKE.CORE.GET_LINEAGE('EV_DEMO.BRONZE.EV_SOURCE_ROWS', 'TABLE', 'DOWNSTREAM', 5))
+          UNION ALL
+          SELECT * FROM TABLE(SNOWFLAKE.CORE.GET_LINEAGE('EV_DEMO.BRONZE.EV_SOURCE_FILES', 'TABLE', 'DOWNSTREAM', 5))
+          UNION ALL
+          SELECT * FROM TABLE(SNOWFLAKE.CORE.GET_LINEAGE('EV_DEMO.SEMANTIC.EV_ASSISTANT', 'CORTEX_AGENT', 'UPSTREAM', 5))
+        )
+        SELECT DISTINCT
+               source_object_schema || '.' || source_object_name AS src, source_object_domain AS src_kind,
+               target_object_schema || '.' || target_object_name AS tgt, target_object_domain AS tgt_kind
+        FROM e
+        WHERE source_object_database = 'EV_DEMO' AND target_object_database = 'EV_DEMO'
+          AND source_object_schema <> 'OPS' AND target_object_schema <> 'OPS'
+        """
+    )
+
+
+@st.cache_data(ttl="1h")
+def load_lineage_objects() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT table_schema || '.' || table_name AS obj, is_iceberg, row_count, last_altered, table_owner, comment
+        FROM EV_DEMO.INFORMATION_SCHEMA.TABLES
+        WHERE table_schema IN ('BRONZE', 'SILVER', 'GOLD', 'SHARE_VIEWS')
+        """
+    )
+
+
+@st.cache_data(ttl="1h")
+def load_snowsight_base() -> str:
+    row = conn.query(
+        "SELECT LOWER(CURRENT_ORGANIZATION_NAME()) AS org, LOWER(CURRENT_ACCOUNT_NAME()) AS acct"
+    ).iloc[0]
+    return f"https://app.snowflake.com/{row['ORG']}/{row['ACCT']}/#/data/databases/EV_DEMO/schemas"
+
+
+def lineage_layer(node: str) -> str:
+    return NODE_LAYER.get(node) or NODE_LAYER.get(node.split(".")[0]) or node.split(".")[0]
+
+
+def lineage_graph(native: pd.DataFrame, objects: pd.DataFrame) -> tuple:
+    # Edge list (source, target, declared?) and node kinds; Iceberg tables get their own color
+    iceberg = set(objects.loc[objects["IS_ICEBERG"] == "YES", "OBJ"])
+    kinds, edges = {}, []
+    for r in native.itertuples(index=False):
+        kinds[r.SRC], kinds[r.TGT] = r.SRC_KIND, r.TGT_KIND
+        edges.append((r.SRC, r.TGT, False))
+    native_pairs = {(a, b) for a, b, _ in edges}
+    for a, b, ka, kb in DECLARED_EDGES:
+        kinds.setdefault(a, ka)
+        kinds.setdefault(b, kb)
+        if (a, b) not in native_pairs:
+            edges.append((a, b, True))
+    for n in iceberg & kinds.keys():
+        kinds[n] = "ICEBERG"
+    return edges, kinds
+
+
+def lineage_related(edges: list, focus: str) -> set:
+    # Focus object + everything upstream and downstream of it
+    up, down = {}, {}
+    for a, b, _ in edges:
+        down.setdefault(a, set()).add(b)
+        up.setdefault(b, set()).add(a)
+    seen = {focus}
+    for graph in (up, down):
+        stack = [focus]
+        while stack:
+            for nxt in graph.get(stack.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+    return seen
+
+
+# Three columns for a 16:9 screen: (Landing, Ingestion, Bronze) | (Silver, External) |
+# (Gold, Semantic + AI, Consumption). Cluster definition order sets the vertical order inside a
+# column; tuned with a renderer (see journal 2026-12-20).
+CLUSTER_ORDER = ["BRONZE", "INGEST", "RAW", "SILVER", "EXTERNAL", "GOLD", "SEMANTIC", "CONSUME"]
+COLUMN_ANCHORS = {  # rank=same groups (listed top to bottom)
+    "col1": ["RAW.EV_LANDING", "RAW.EV_LANDING_FILES_STREAM", "OPS.T_INGEST", "BRONZE.SP_INGEST_SOCRATA",
+             "BRONZE.EV_SOURCE_FILES", "BRONZE.EV_SOURCE_ROWS"],
+    "gold": ["GOLD.DIM_MODEL", "SEMANTIC.EV_REGISTRATIONS_SV", "SHARE_VIEWS.V_EV_REGISTRATION",
+             "SHARE_VIEWS.V_REGISTRATION_UTILITY"],
+    "gold+1": ["GOLD.V_FACT_CURRENT", "SEMANTIC.EV_ASSISTANT", "Shares: EV_DEMO_GOLD_SHARE, _V2"],
+    "gold+2": ["SEMANTIC.EV_INSIGHTS_APP", "Listing: EV_DEMO_GOLD_LISTING", "Listing: EV_DEMO_GOLD_LISTING_V2"],
+}
+
+
+def lineage_dot(edges: list, kinds: dict, focus: str | None, cluster_order: list | None = None) -> str:
+    related = lineage_related(edges, focus) if focus else set(kinds)
+    clusters = {}
+    for n in kinds:
+        clusters.setdefault(lineage_layer(n), []).append(n)
+    lines = ["digraph { rankdir=LR; newrank=true; nodesep=0.12; ranksep=0.45; pad=0.1;",
+             'node [shape=box, style="rounded,filled", fontname=Helvetica, fontsize=10, height=0.3, margin="0.08,0.03"];',
+             "edge [arrowsize=0.6];"]
+    corder = cluster_order or CLUSTER_ORDER
+    order = sorted(clusters, key=lambda c: corder.index(c) if c in corder else 99)
+    for i, layer in enumerate(order):
+        label = LINEAGE_LAYERS.get(layer, (9, layer))[1]
+        lines.append(f'subgraph cluster_{i} {{ label="{label}"; labeljust=l; style="rounded,dashed"; '
+                     'color="#999999"; fontname=Helvetica; fontsize=11; margin=6;')
+        for n in sorted(clusters[layer]):
+            kind = kinds[n]
+            short = n.split(".", 1)[1] if "." in n and not n.startswith(("Shares:", "Listing:", "Marketplace:")) else n
+            on = n in related
+            fill = KIND_COLOR.get(kind, "#eeeeee") if on else "#f7f7f7"
+            font = "#222222" if on else "#bbbbbb"
+            border = ', penwidth=2.5, color="#e6550d"' if n == focus else ""
+            lines.append(f'"{n}" [label="{short}\\n{kind.lower().replace("_", " ")}", fillcolor="{fill}", '
+                         f'fontcolor="{font}"{border}];')
+        lines.append("}")
+    for a, b, declared in edges:
+        on = a in related and b in related
+        style = "dashed" if declared else "solid"
+        color = ("#6a51a3" if declared else "#555555") if on else "#dddddd"
+        la, lb = lineage_layer(a), lineage_layer(b)
+        # Edges that must not create columns: External sources, ingestion into Bronze (same column),
+        # Gold into Semantic + AI / Consumption (stacked under Gold)
+        free = la == "EXTERNAL" or (la == "INGEST" and lb == "BRONZE") or (la == "GOLD" and lb in ("SEMANTIC", "CONSUME"))
+        lines.append(f'"{a}" -> "{b}" [style={style}, color="{color}"{", constraint=false" if free else ""}];')
+    for group in COLUMN_ANCHORS.values():
+        nodes = [n for n in group if n in kinds]
+        if len(nodes) > 1:
+            lines.append("{ rank=same; " + " ".join(f'"{n}";' for n in nodes) + " }")
+    # External in the Silver column
+    if "BRONZE.EV_SOURCE_ROWS" in kinds:
+        lines.extend(f'"BRONZE.EV_SOURCE_ROWS" -> "{n}" [style=invis];' for n in clusters.get("EXTERNAL", []))
+    # Gold entirely to the right of Silver: its tables start after EV_VEHICLE_UTILITY (Silver spans
+    # two ranks; without this Gold shares the second one and is pushed under Silver)
+    if "SILVER.EV_VEHICLE_UTILITY" in kinds:
+        lines.extend(f'"SILVER.EV_VEHICLE_UTILITY" -> "{n}" [style=invis];'
+                     for n in clusters.get("GOLD", []) if kinds[n] == "DYNAMIC_TABLE")
+    # Column 3 order (Gold, Semantic + AI, Consumption) comes from edge crossings, not from the
+    # cluster order: pull Consumption down from External and the Semantic View up from Silver
+    pull = ["SHARE_VIEWS.V_EV_REGISTRATION", "SHARE_VIEWS.V_REGISTRATION_UTILITY", "Shares: EV_DEMO_GOLD_SHARE, _V2"]
+    lines.extend(f'"{e}" -> "{c}" [style=invis, constraint=false];'
+                 for e in clusters.get("EXTERNAL", []) for c in pull if c in kinds)
+    if {"SILVER.EV_VEHICLE", "SEMANTIC.EV_REGISTRATIONS_SV"} <= kinds.keys():
+        lines.append('"SILVER.EV_VEHICLE" -> "SEMANTIC.EV_REGISTRATIONS_SV" [style=invis, constraint=false];')
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def render_lineage(edges: list, kinds: dict, focus: str | None) -> None:
+    st.graphviz_chart(lineage_dot(edges, kinds, focus), width="stretch")
+
+
+# ---------- FinOps tab (7): OPS cost views (ACCOUNT_USAGE, up to a few hours of latency) ----------
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_cost_mtd() -> pd.DataFrame:
+    return conn.query(
+        "SELECT category, guardrail, credits_mtd, usd_mtd, credits_projected, usd_projected "
+        "FROM EV_DEMO.OPS.V_COST_MTD ORDER BY credits_mtd DESC"
+    )
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_cost_daily() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT usage_date,
+               CASE WHEN service_type ILIKE 'SNOWFLAKE_COCO%' THEN 'Development (CoCo)'
+                    WHEN service_type = 'WAREHOUSE_METERING' THEN 'Warehouse'
+                    WHEN service_type = 'SNOWPARK_CONTAINER_SERVICES' THEN 'App containers (Streamlit)'
+                    WHEN service_type ILIKE 'CORTEX%' OR service_type IN ('AI_SERVICES', 'SNOWFLAKE_COWORK',
+                         'SNOWFLAKE_INTELLIGENCE') THEN 'AI (solution)'
+                    ELSE 'Serverless and other' END AS category,
+               SUM(credits) AS credits
+        FROM EV_DEMO.OPS.V_COST_DAILY
+        GROUP BY 1, 2 ORDER BY 1
+        """
+    )
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_cost_by_user() -> pd.DataFrame:
+    return conn.query(
+        "SELECT usage_month, user_group, category, credits, usd FROM EV_DEMO.OPS.V_COST_BY_USER "
+        "ORDER BY usage_month DESC, credits DESC"
+    )
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_cost_per_load() -> pd.DataFrame:
+    return conn.query(
+        "SELECT CONVERT_TIMEZONE('America/Sao_Paulo', started_at)::TIMESTAMP_NTZ AS started_at_brt, status, "
+        "files_loaded, bronze_rows, warehouse_credits, dmf_credits, total_credits, usd "
+        "FROM EV_DEMO.OPS.V_COST_PER_LOAD ORDER BY started_at DESC"
+    )
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_guardrails() -> pd.DataFrame:
+    # Owner's rights procedure (sql/14): reads monitor/quota/budget/agent/app configuration.
+    # CALL results cannot be fetched with conn.query (fetch_pandas_all): collect the rows instead
+    rows = conn.session().sql("CALL EV_DEMO.OPS.SP_FINOPS_GUARDRAILS()").collect()
+    return pd.DataFrame([r.as_dict() for r in rows])
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_cost_ai() -> pd.DataFrame:
+    return conn.query(
+        "SELECT item, SUM(requests) AS requests, SUM(tokens) AS tokens, SUM(credits) AS credits, SUM(usd) AS usd "
+        "FROM EV_DEMO.OPS.V_COST_CORTEX_AI GROUP BY 1 ORDER BY credits DESC"
+    )
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_storage() -> pd.DataFrame:
+    return conn.query(
+        "SELECT layer, external_iceberg, tables, rows_, mb FROM EV_DEMO.OPS.V_STORAGE_BY_LAYER ORDER BY mb DESC"
+    )
+
+
+@st.cache_data(ttl=FINOPS_TTL)
+def load_transfer() -> pd.DataFrame:
+    return conn.query(
+        "SELECT transfer_type, route, SUM(mb_transferred) AS mb FROM EV_DEMO.OPS.V_COST_TRANSFER "
+        "GROUP BY 1, 2 ORDER BY mb DESC"
+    )
+
 
 
 # ---------- Data quality tab (6): evidence per PDF dimension ----------
@@ -385,9 +683,19 @@ def load_dq_history() -> pd.DataFrame:
     )
 
 
-# ---------- Live demo controls (tab 1): March/2023 load and reset ----------
+# ---------- Live demo controls (tab 2): March/2023 load and reset ----------
 # Writes go through owner's-rights procedures in sql/09_demo_controls.sql; the app only
 # issues the REMOVE of the landing file, which procedures cannot run.
+
+@st.cache_data(ttl="1h")
+def load_task_graph_url() -> str:
+    # Snowsight page of the root task (Graph tab); org/account from the session, so it works in any account
+    row = conn.query(
+        "SELECT LOWER(CURRENT_ORGANIZATION_NAME()) AS org, LOWER(CURRENT_ACCOUNT_NAME()) AS acct"
+    ).iloc[0]
+    return (f"https://app.snowflake.com/{row['ORG']}/{row['ACCT']}"
+            "/#/data/databases/EV_DEMO/schemas/OPS/task/T_INGEST/graph")
+
 
 def load_demo_state() -> dict:
     # Not cached: drives which button is shown and the progress poll
@@ -416,7 +724,7 @@ def load_demo_state() -> dict:
 def demo_load() -> None:
     res = conn.session().sql("CALL EV_DEMO.OPS.SP_DEMO_LOAD_MARCH()").collect()[0][0]
     st.session_state["demo_msg"] = ("load", res)
-    st.cache_data.clear()
+    clear_data_caches()
 
 
 def demo_reset() -> None:
@@ -426,7 +734,7 @@ def demo_reset() -> None:
     ).collect()
     res = session.sql("CALL EV_DEMO.OPS.SP_DEMO_RESET_MARCH()").collect()[0][0]
     st.session_state["demo_msg"] = ("reset", res)
-    st.cache_data.clear()
+    clear_data_caches()
 
 
 def demo_phase(s: dict) -> str:
@@ -435,6 +743,65 @@ def demo_phase(s: dict) -> str:
     if s["MARCH_IN_LANDING"] or s["MARCH_IN_BRONZE"] or s["MARCH_IN_GOLD"]:
         return "loaded"
     return "idle"
+
+
+# Live graph of the Task DAG run started by the last "Load March 2023" click.
+# INFORMATION_SCHEMA.TASK_HISTORY is near real time (ACCOUNT_USAGE lags up to 45 min).
+DAG_EDGES = [("T_INGEST", "T_REFRESH_SILVER"), ("T_INGEST", "T_REFRESH_GOLD"),
+             ("T_REFRESH_SILVER", "T_FINALIZE"), ("T_REFRESH_GOLD", "T_FINALIZE")]
+DAG_TASKS = ["T_INGEST", "T_REFRESH_SILVER", "T_REFRESH_GOLD", "T_FINALIZE"]
+TASK_STYLE = {  # state -> (fill, label)
+    "WAITING": ("#eeeeee", "waiting"), "SCHEDULED": ("#deebf7", "scheduled"),
+    "EXECUTING": ("#fdd49e", "running"), "SUCCEEDED": ("#c7e9c0", "succeeded"),
+    "FAILED": ("#fcbba1", "failed"), "CANCELLED": ("#fcbba1", "cancelled"), "SKIPPED": ("#eeeeee", "skipped"),
+}
+
+
+def load_dag_run() -> pd.DataFrame:
+    # Not cached: polled while the load runs. Tasks of the first real (not SKIPPED) graph run
+    # after the last load click; later SKIPPED root runs (stream empty) are ignored
+    return conn.query(
+        """
+        WITH h AS (
+          SELECT graph_run_group_id, name, state, scheduled_time, query_start_time, completed_time, error_message
+          FROM TABLE(EV_DEMO.INFORMATION_SCHEMA.TASK_HISTORY(
+                 SCHEDULED_TIME_RANGE_START => DATEADD('hour', -6, CURRENT_TIMESTAMP()), RESULT_LIMIT => 200))
+          WHERE database_name = 'EV_DEMO' AND schema_name = 'OPS'
+            AND scheduled_time >= (SELECT MAX(started_at) FROM EV_DEMO.OPS.DEMO_ACTIONS WHERE action = 'LOAD_MARCH')
+        ),
+        g AS (
+          SELECT graph_run_group_id FROM h
+          WHERE name = 'T_INGEST' AND state <> 'SKIPPED'
+          ORDER BY scheduled_time LIMIT 1
+        )
+        SELECT name, state, scheduled_time, query_start_time, completed_time, error_message,
+               DATEDIFF('second', COALESCE(query_start_time, scheduled_time),
+                        COALESCE(completed_time, CURRENT_TIMESTAMP())) AS seconds
+        FROM h
+        WHERE graph_run_group_id = (SELECT graph_run_group_id FROM g)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY name ORDER BY scheduled_time DESC) = 1
+        """
+    )
+
+
+def render_dag_run(run: pd.DataFrame) -> None:
+    by_task = {r["NAME"]: r for _, r in run.iterrows()}
+    nodes = []
+    for t in DAG_TASKS:
+        r = by_task.get(t)
+        state = r["STATE"] if r is not None else "WAITING"
+        fill, label = TASK_STYLE.get(state, ("#eeeeee", state.lower()))
+        secs = f"\\n{int(r['SECONDS'])} s" if r is not None and pd.notna(r["SECONDS"]) else ""
+        nodes.append(f'"{t}" [label="{t}\\n{label}{secs}", fillcolor="{fill}"];')
+    edges = [f'"{a}" -> "{b}";' for a, b in DAG_EDGES]
+    st.graphviz_chart(
+        "digraph { rankdir=LR; node [shape=box, style=\"rounded,filled\", fontname=Helvetica, fontsize=11]; "
+        + " ".join(nodes + edges) + " }",
+        width="stretch",
+    )
+    failed = run[run["STATE"] == "FAILED"]
+    for _, r in failed.iterrows():
+        st.error(f"{r['NAME']}: {r['ERROR_MESSAGE']}", icon=":material/error:")
 
 
 def demo_controls() -> None:
@@ -448,7 +815,9 @@ def demo_controls() -> None:
                 st.write("Start the live load? Bronze -> Silver -> Gold, incremental refresh, reconciliation.")
                 st.button("Confirm load", type="primary", on_click=demo_load, key="confirm_load")
         elif phase == "loading":
-            st.info("Load in progress: file landed, Task DAG running (ingest -> refresh -> finalizer)...",
+            # Markdown link opens in a new browser tab
+            st.info("Load in progress: file landed, Task DAG running (ingest -> refresh -> finalizer)... "
+                    f"[Open the task graph in Snowsight]({load_task_graph_url()})",
                     icon=":material/hourglass_top:")
             poll_load()
         else:
@@ -459,6 +828,8 @@ def demo_controls() -> None:
                     f"{int(run['GOLD_FACT_ROWS']):,} rows reconciled.",
                     icon=":material/check_circle:",
                 )
+            with st.expander("Task graph of the last load"):
+                render_dag_run(load_dag_run())
             with st.popover("Reset demo (remove March)", icon=":material/restart_alt:"):
                 st.write("Remove snapshot 2023-03 from landing and Bronze and refresh Silver/Gold (incremental)?")
                 st.button("Confirm reset", type="primary", on_click=demo_reset, key="confirm_reset")
@@ -468,13 +839,17 @@ def demo_controls() -> None:
             st.caption(f"{kind} result: {res}")
 
 
-@st.fragment(run_every=10)
+@st.fragment(run_every=5)
 def poll_load() -> None:
-    # Re-checks every 10 s while loading; reruns the whole app once the DAG finished
+    # Re-checks every 5 s while loading (live task graph); reruns the whole app once the DAG finished
     s = load_demo_state()
     if demo_phase(s) != "loading":
-        st.cache_data.clear()
+        clear_data_caches()
         st.rerun(scope="app")
+    run = load_dag_run()
+    if run.empty:
+        st.caption("File landed: waiting for the stream to trigger the Task DAG...")
+    render_dag_run(run)
     st.caption(f"Checked at {pd.Timestamp.now(tz=BRT):%H:%M:%S} (BRT)")
 
 
@@ -600,25 +975,102 @@ snapshots = load_snapshots()
 snap_options = list(snapshots["SNAPSHOT_DATE"])
 with head_l:
     snap = st.selectbox(
-        "Snapshot (tabs 2, 3 and 4)", snap_options, index=len(snap_options) - 1,
+        "Snapshot (tabs 3 and 4)", snap_options, index=len(snap_options) - 1,
         format_func=lambda d: d.strftime("%Y-%m"),
     )
 
 TAB_LABELS = [
-    "Ask (AI)", "1. Monthly adoption", "2. BEV x PHEV by county", "3. Range", "4. Price",
-    "5. Pipeline health", "6. Data quality",
+    "Ask (AI)", "1. Lineage", "2. Monthly adoption", "3. BEV x PHEV by county", "4. Price & Range",
+    "5. Operations", "6. Data quality", "7. FinOps",
 ]
 try:
-    # Chat is the first tab, but the app opens on the dashboard
-    tab_ask, tab1, tab2, tab_range, tab_price, tab_health, tab_dq = st.tabs(TAB_LABELS, default=TAB_LABELS[1])
+    # Chat and Lineage come first, but the app opens on Monthly adoption
+    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops = st.tabs(
+        TAB_LABELS, default="2. Monthly adoption")
 except TypeError:  # older Streamlit without st.tabs(default=)
-    tab_ask, tab1, tab2, tab_range, tab_price, tab_health, tab_dq = st.tabs(TAB_LABELS)
+    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops = st.tabs(TAB_LABELS)
+
+# ---------- Tab 4 views (Price / Range selector) ----------
+def range_view() -> None:
+    rng = for_snapshot(load_range_by_model_all(), snap)
+    # Top 5 BEV union top 5 PHEV in one chart, colored by type
+    top = pd.concat([rng[rng["EV_TYPE_CODE"] == t].head(5) for t in ("BEV", "PHEV")])
+    # Label carries the type: BMW I3 / KIA NIRO exist as BEV and PHEV and would stack in one bar
+    top = numeric(top, ["AVG_RANGE_MI"])
+    top = top.assign(MODEL_LABEL=top["MODEL_NAME"] + " (" + top["EV_TYPE_CODE"] + ", "
+                     + top["AVG_RANGE_MI"].round().astype(int).astype(str) + " mi)")
+    st.subheader("Top 5 BEV and top 5 PHEV models by average electric range")
+    # Same style as the price chart: model name inside each bar, thick bars with little spacing
+    y = alt.Y("MODEL_LABEL:N", sort=alt.EncodingSortField("AVG_RANGE_MI", order="descending"), axis=None,
+              scale=alt.Scale(paddingInner=0.08))
+    bars = alt.Chart(top).mark_bar().encode(
+        x=alt.X("AVG_RANGE_MI:Q", title="Average electric range (mi)", scale=alt.Scale(zero=True)),
+        y=y,
+        color=alt.Color("EV_TYPE_CODE:N", title=None, legend=alt.Legend(orient="top")),
+        tooltip=["MODEL_LABEL", "EV_TYPE_CODE", alt.Tooltip("AVG_RANGE_MI:Q", format=",.0f")],
+    )
+    labels = alt.Chart(top).mark_text(align="left", dx=6, fontWeight="bold").encode(
+        x=alt.value(0), y=y, text="MODEL_LABEL:N"
+    )
+    st.altair_chart((bars + labels).properties(height=44 * len(top)), width="stretch")
+    st.dataframe(top.drop(columns=["MODEL_LABEL", "COVERAGE_PCT"]), hide_index=True, width="stretch")
+    st.caption(
+        f"Only models with at least {MIN_RANGE_SAMPLE} vehicles with researched range (all model years). "
+        "Range 0 in the source means 'not researched' and is excluded."
+    )
+
+
+# Reference price (average MSRP, cheapest first)
+def price_view() -> None:
+    st.subheader("Models with the lowest reference price (average base MSRP)")
+    cov = for_snapshot(load_msrp_coverage_all(), snap).iloc[0]
+    msrp = for_snapshot(load_msrp_models_all(), snap)
+    st.warning(
+        f"Small sample: base MSRP is known for only {int(cov['WITH_MSRP']):,} of "
+        f"{int(cov['VEHICLES']):,} vehicles ({100 * cov['WITH_MSRP'] / cov['VEHICLES']:.1f}%), "
+        f"in {len(msrp)} models, mostly 2016-2019. The source stopped publishing MSRP for newer "
+        "models, so this ranking is illustrative and not representative of the fleet.",
+        icon=":material/warning:",
+    )
+    # Top 5 cheapest (average MSRP) overall and among models with >= 100 mi of average range.
+    # One row per group x model: a model in both groups gets two bars instead of a doubled one
+    cheap = numeric(msrp, ["AVG_MSRP_USD", "AVG_RANGE_MI"]).sort_values("AVG_MSRP_USD")
+    cheap = cheap.assign(
+        MODEL_LABEL=cheap["MAKE"] + " " + cheap["MODEL"] + " (" + cheap["EV_TYPE_CODE"] + ", "
+        + cheap["AVG_RANGE_MI"].round().astype(int).astype(str) + " mi)"
+    )
+    groups = pd.concat(
+        [
+            cheap.head(5).assign(GROUP="All models"),
+            cheap[cheap["AVG_RANGE_MI"] >= 100].head(5).assign(GROUP="Range >= 100 mi"),
+        ]
+    )
+    st.markdown("**Cheapest models by average MSRP: top 5 overall and top 5 with at least 100 mi of range**")
+    # Altair (ships with Streamlit): model name inside each bar, thick bars with little spacing
+    groups = groups.assign(ROW=groups["GROUP"] + " | " + groups["MODEL_LABEL"])
+    y = alt.Y("ROW:N", sort=alt.EncodingSortField("AVG_MSRP_USD", order="ascending"), axis=None,
+              scale=alt.Scale(paddingInner=0.08))
+    bars = alt.Chart(groups).mark_bar().encode(
+        x=alt.X("AVG_MSRP_USD:Q", title="Average MSRP (USD)", scale=alt.Scale(zero=True)),
+        y=y,
+        color=alt.Color("GROUP:N", title=None, legend=alt.Legend(orient="top")),
+        tooltip=["MODEL_LABEL", "GROUP", alt.Tooltip("AVG_MSRP_USD:Q", format=",.0f"), "AVG_RANGE_MI"],
+    )
+    labels = alt.Chart(groups).mark_text(align="left", dx=6, fontWeight="bold").encode(
+        x=alt.value(0), y=y, text="MODEL_LABEL:N"
+    )
+    st.altair_chart((bars + labels).properties(height=44 * len(groups)), width="stretch")
+    n_range = int((cheap["AVG_RANGE_MI"] >= 100).sum())
+    if n_range < 5:
+        st.caption(f"Only {n_range} models with known MSRP reach 100 mi of average range.")
+    st.dataframe(msrp, hide_index=True, width="stretch")
+
 
 # ---------- Tab Ask: chat with the Cortex Agent ----------
 with tab_ask:
     ask_tab()
 
-# ---------- Tab 1: month-over-month adoption ----------
+# ---------- Tab 2: month-over-month adoption ----------
 with tab1:
     demo_controls()
     adoption = load_adoption()
@@ -643,9 +1095,86 @@ with tab1:
     st.dataframe(load_make_mom(), hide_index=True, width="stretch")
     st.caption("Vehicles is a snapshot count (semi-additive): compare snapshots, do not sum them.")
 
-# ---------- Tab 2: BEV x PHEV by county ----------
+# Fixed classes: county totals are very skewed (King holds a large share), so a linear
+# scale would paint every other county the same light blue
+MAP_BINS = [100, 1_000, 10_000]
+MAP_CLASSES = ["1 - 100", "100 - 1k", "1k - 10k", "10k+"]
+MAP_BLUES = ["#c6dbef", "#6baed6", "#2171b5", "#08306b"]
+MAP_METRICS = {"Total": "VEHICLES", "BEV": "BEV", "PHEV": "PHEV"}
+
+
+def d3_winding(geom: dict) -> dict:
+    # Snowflake emits RFC 7946 rings (exterior counter-clockwise); d3/Vega expects the
+    # opposite, otherwise each county is drawn as "the whole globe minus the county"
+    def ccw(r):
+        return sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in pairwise(r)) > 0
+
+    def poly(p):
+        return [p[0][::-1] if ccw(p[0]) else p[0]] + [r if ccw(r) else r[::-1] for r in p[1:]]
+
+    if geom["type"] == "Polygon":
+        geom["coordinates"] = poly(geom["coordinates"])
+    elif geom["type"] == "MultiPolygon":
+        geom["coordinates"] = [poly(p) for p in geom["coordinates"]]
+    return geom
+
+
+def county_map(terr: pd.DataFrame, shapes: pd.DataFrame, metric: str) -> alt.LayerChart:
+    stats = numeric(terr, ["BEV", "PHEV", "VEHICLES", "BEV_SHARE_PCT"]).set_index("COUNTY")
+    features = []
+    for county, geojson in shapes[["COUNTY", "GEOJSON"]].itertuples(index=False):
+        props = {"COUNTY": county, "CLASS": "No data"}
+        if county in stats.index:
+            row = stats.loc[county]
+            n = row[MAP_METRICS[metric]]
+            props.update(BEV=int(row["BEV"]), PHEV=int(row["PHEV"]), TOTAL=int(row["VEHICLES"]),
+                         BEV_PCT=float(row["BEV_SHARE_PCT"]))
+            if n > 0:
+                props["CLASS"] = MAP_CLASSES[sum(n > b for b in MAP_BINS)]
+        features.append({"type": "Feature", "geometry": d3_winding(json.loads(geojson)), "properties": props})
+    data = alt.InlineData(values={"type": "FeatureCollection", "features": features},
+                          format=alt.DataFormat(property="features", type="json"))
+    areas = alt.Chart(data).mark_geoshape(stroke="white", strokeWidth=0.8).encode(
+        color=alt.Color("properties.CLASS:N", title=f"{metric} EVs",
+                        scale=alt.Scale(domain=MAP_CLASSES + ["No data"], range=MAP_BLUES + ["#9e9e9e"]),
+                        legend=alt.Legend(orient="right")),
+        tooltip=[alt.Tooltip("properties.COUNTY:N", title="County"),
+                 alt.Tooltip("properties.TOTAL:Q", title="Total", format=","),
+                 alt.Tooltip("properties.BEV:Q", title="BEV", format=","),
+                 alt.Tooltip("properties.PHEV:Q", title="PHEV", format=","),
+                 alt.Tooltip("properties.BEV_PCT:Q", title="% BEV", format=".1f")],
+    ).project(type="mercator")
+    # Value of the selected metric at each county centroid, visible without hovering
+    # Label = value of the selector; hovering the label shows the same full card as the area
+    pts = numeric(shapes[["COUNTY", "LON", "LAT"]], ["LON", "LAT"]).merge(
+        stats[["BEV", "PHEV", "VEHICLES", "BEV_SHARE_PCT"]], left_on="COUNTY", right_index=True, how="inner")
+    pts = pts.assign(N=pts[MAP_METRICS[metric]])
+    pts = pts[pts["N"] > 0]
+    pts = pts.assign(
+        LABEL=pts["N"].map(lambda n: f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}"),
+        DARK=pts["N"] > MAP_BINS[1])
+    labels = alt.Chart(pts).mark_text(fontSize=11, fontWeight="bold").encode(
+        longitude="LON:Q", latitude="LAT:Q", text="LABEL:N",
+        color=alt.condition("datum.DARK", alt.value("white"), alt.value("#08306b")),
+        tooltip=[alt.Tooltip("COUNTY:N", title="County"),
+                 alt.Tooltip("VEHICLES:Q", title="Total", format=","),
+                 alt.Tooltip("BEV:Q", title="BEV", format=","),
+                 alt.Tooltip("PHEV:Q", title="PHEV", format=","),
+                 alt.Tooltip("BEV_SHARE_PCT:Q", title="% BEV", format=".1f")],
+    ).project(type="mercator")
+    return (areas + labels).properties(height=460)
+
+
+# ---------- Tab 3: BEV x PHEV by county ----------
 with tab2:
     terr = for_snapshot(load_territory_all(), snap)
+    shapes = load_county_shapes()
+    if not shapes.empty:
+        st.subheader(f"EVs by County, Washington State - {snap:%Y-%m}")
+        metric = st.segmented_control("Show", list(MAP_METRICS), default="Total", key="map_metric") or "Total"
+        st.altair_chart(county_map(terr, shapes, metric), width="stretch")
+        st.caption("Grey: no registered EVs in the snapshot. Source of the county outlines: "
+                   "U.S. Census Block Group Metadata with Geometry (Snowflake Marketplace).")
     top = terr.head(15)
     st.subheader(f"Top 15 Washington counties - {snap:%Y-%m}")
     st.bar_chart(
@@ -654,48 +1183,80 @@ with tab2:
     )
     st.dataframe(terr.drop(columns="BEV_SHARE_PCT"), hide_index=True, width="stretch")
 
-# ---------- Tab 3: range by model ----------
-with tab_range:
-    rng = for_snapshot(load_range_by_model_all(), snap)
-    # Top 10 BEV union top 10 PHEV in one chart, colored by type
-    top = pd.concat([rng[rng["EV_TYPE_CODE"] == t].head(10) for t in ("BEV", "PHEV")])
-    # Label carries the type: BMW I3 / KIA NIRO exist as BEV and PHEV and would stack in one bar
-    top = top.assign(MODEL_LABEL=top["MODEL_NAME"] + " (" + top["EV_TYPE_CODE"] + ")")
-    st.subheader("Top 10 BEV and top 10 PHEV models by average electric range")
-    st.bar_chart(numeric(top, ["AVG_RANGE_MI"]), x="MODEL_LABEL", y="AVG_RANGE_MI", color="EV_TYPE_CODE",
-                 horizontal=True, sort="-AVG_RANGE_MI")
-    st.dataframe(top.drop(columns=["MODEL_LABEL", "COVERAGE_PCT"]), hide_index=True, width="stretch")
-    st.caption(
-        f"Only models with at least {MIN_RANGE_SAMPLE} vehicles with researched range (all model years). "
-        "Range 0 in the source means 'not researched' and is excluded."
-    )
-
-# ---------- Tab 4: reference price (USD per mile of range) ----------
+# ---------- Tab 4: price & range (selector between the two views) ----------
 with tab_price:
-    st.subheader("Models with the best reference price (USD per mile of range)")
-    cov = for_snapshot(load_msrp_coverage_all(), snap).iloc[0]
-    msrp = for_snapshot(load_msrp_models_all(), snap)
-    st.warning(
-        f"Small sample: base MSRP is known for only {int(cov['WITH_MSRP']):,} of "
-        f"{int(cov['VEHICLES']):,} vehicles ({100 * cov['WITH_MSRP'] / cov['VEHICLES']:.1f}%), "
-        f"in {len(msrp)} models, mostly 2016-2019. The source stopped publishing MSRP for newer "
-        "models, so this ranking is illustrative and not representative of the fleet.",
-        icon=":material/warning:",
-    )
-    st.dataframe(msrp, hide_index=True, width="stretch")
+    view = st.segmented_control("View", ["Price", "Range"], default="Price", key="price_range_view") or "Price"
+    if view == "Price":
+        price_view()
+    else:
+        range_view()
 
-# ---------- Tab 5: pipeline health ----------
-with tab_health:
+# ---------- Tab 1: lineage (where does each object come from, what does it feed?) ----------
+with tab_lineage:
+    with st.spinner("Reading lineage..."):
+        lin_native = load_lineage_edges()
+        lin_objects = load_lineage_objects()
+    lin_edges, lin_kinds = lineage_graph(lin_native, lin_objects)
+    n_declared = sum(1 for e in lin_edges if e[2])
+
+    l1, l2, l3, l4 = st.columns(4)
+    l1.metric("Objects", len(lin_kinds))
+    l2.metric("Native edges", len(lin_edges) - n_declared)
+    l3.metric("Declared edges", n_declared)
+    l4.metric("Layers", len({lineage_layer(n) for n in lin_kinds}))
+
+    st.subheader("End-to-end lineage of the business pipeline")
+    focus = st.selectbox(
+        "Focus on an object (highlights everything upstream and downstream)",
+        ["(none)", *sorted(lin_kinds)], key="lineage_focus",
+    )
+    render_lineage(lin_edges, lin_kinds, None if focus == "(none)" else focus)
+    st.caption(
+        "Solid edges: Snowflake lineage (SNOWFLAKE.CORE.GET_LINEAGE). Dashed edges: declared by the project, "
+        "where Snowflake does not record lineage (landing file to Bronze through the stream, task and Snowpark "
+        "procedure; Iceberg volume; Marketplace data; app; shares and listings). OPS objects are not shown."
+    )
+
+    st.subheader("Objects")
+    base = load_snowsight_base()
+    path = {"DYNAMIC_TABLE": "dynamic-table", "ICEBERG": "dynamic-table", "TABLE": "table", "VIEW": "view"}
+    meta = lin_objects.set_index("OBJ")
+    rows = []
+    for n in sorted(lin_kinds, key=lambda x: (LINEAGE_LAYERS.get(lineage_layer(x), (9, ""))[0], x)):
+        kind = lin_kinds[n]
+        m = meta.loc[n] if n in meta.index else None
+        schema, _, name = n.partition(".")
+        rows.append({
+            "LAYER": LINEAGE_LAYERS.get(lineage_layer(n), (9, lineage_layer(n)))[1],
+            "OBJECT": n, "TYPE": kind.lower().replace("_", " "),
+            "ROWS": int(m["ROW_COUNT"]) if m is not None and pd.notna(m["ROW_COUNT"]) else None,
+            "LAST_ALTERED": m["LAST_ALTERED"] if m is not None else None,
+            "OWNER": m["TABLE_OWNER"] if m is not None else None,
+            "COMMENT": m["COMMENT"] if m is not None else None,
+            "SNOWSIGHT": f"{base}/{schema}/{path[kind]}/{name}/lineage" if kind in path and name else None,
+        })
+    st.dataframe(
+        pd.DataFrame(rows), hide_index=True, width="stretch",
+        column_config={"SNOWSIGHT": st.column_config.LinkColumn("Snowsight", display_text="Open lineage")},
+    )
+    st.caption("Open lineage opens the object's Lineage tab in Snowsight (column lineage, tags). "
+               "Row-level audit trail (source file to Gold, by load_id) is in tab 6, section 6.")
+
+# ---------- Tab 5: operations (is the pipeline healthy?) ----------
+with tab_ops:
     runs = load_runs()
     modes = load_refresh_modes()
-    dq = load_dq()
+    ops_alerts = load_alert_history()
+    ops_lineage = load_lineage()
 
     full_count = int(modes.loc[modes["REFRESH_ACTION"] == "FULL", "REFRESHES"].sum())
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("DAG runs", len(runs), delta=f"{int((runs['STATUS'] != 'OK').sum())} not OK", delta_color="inverse")
-    c2.metric("Last run", runs.iloc[0]["STATUS"] if len(runs) else "-")
-    c3.metric("DMF expectations PASS", f"{int((dq['STATUS'] == 'PASS').sum())}/{len(dq)}")
+    ops_days = int(ops_lineage["DAYS_SINCE_LOAD"].min()) if len(ops_lineage) else None
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Last run", runs.iloc[0]["STATUS"] if len(runs) else "-")
+    c2.metric("DAG runs", len(runs), delta=f"{int((runs['STATUS'] != 'OK').sum())} not OK", delta_color="inverse")
+    c3.metric("Days since last load", ops_days if ops_days is not None else "-")
     c4.metric("FULL refreshes (6 days)", full_count)
+    c5.metric("Alerts triggered (6 days)", int((ops_alerts["STATE"] == "TRIGGERED").sum()))
 
     st.subheader("Loads (Bronze files)")
     st.dataframe(load_files(), hide_index=True, width="stretch")
@@ -707,10 +1268,17 @@ with tab_health:
     pivot = modes.pivot_table(index="DYNAMIC_TABLE", columns="REFRESH_ACTION", values="REFRESHES", fill_value=0)
     st.dataframe(pivot, width="stretch")
     st.caption("FULL/REINITIALIZE only at creation; monthly loads must be INCREMENTAL or NO_DATA.")
-    st.caption("Data quality evidence (DMFs, quarantine, schema, lineage, alerts) is in tab 6.")
 
-    st.subheader("Cost since EV_DEMO creation")
-    st.dataframe(load_cost(), hide_index=True, width="stretch")
+    st.subheader("Alerting")
+    st.caption("Serverless hourly alert OPS.ALERT_EV_PIPELINE e-mails when any issue below appears.")
+    al_l, al_r = st.columns(2)
+    with al_l:
+        st.markdown("**ALERT_EV_PIPELINE history**")
+        st.dataframe(ops_alerts, hide_index=True, width="stretch")
+    with al_r:
+        st.markdown("**Issues the alert watches (OPS.V_PIPELINE_ISSUES)**")
+        st.dataframe(load_issues(), hide_index=True, width="stretch")
+    st.caption("Data quality evidence is in tab 6; cost and guardrails are in tab 7.")
 
 # ---------- Tab 6: data quality (one section per PDF validation type) ----------
 with tab_dq:
@@ -736,7 +1304,6 @@ with tab_dq:
     total_orphans = int(orphans["ORPHANS"].sum())
     days_since = int(lineage["DAYS_SINCE_LOAD"].min()) if len(lineage) else None
     lineage_ok = bool(lineage["LINEAGE_OK"].all()) if len(lineage) else False
-    alerts_fired = int((alerts["STATE"] == "TRIGGERED").sum())
     alert_errors = int(alerts["SQL_ERROR_MESSAGE"].notna().sum())
 
     k1, k2, k3, k4 = st.columns(4)
@@ -768,7 +1335,7 @@ with tab_dq:
                  flag(last_run is not None and bool(last_run["RECONCILIATION_OK"]) and exp_pass("AGG_RECONCILES"))),
                 ("Lineage / auditability", "load_id trail file -> Bronze -> Silver -> quarantine -> Gold; run logs",
                  flag(lineage_ok)),
-                ("Alerting", "Serverless hourly alert ALERT_EV_PIPELINE -> e-mail", flag(alert_errors == 0)),
+                ("Alerting", "Serverless hourly alert ALERT_EV_PIPELINE -> e-mail (details in tab 5)", flag(alert_errors == 0)),
                 ("DQ metrics tracking", "DMF measurement history (SNOWFLAKE.LOCAL)", flag(len(history) > 0)),
             ],
             columns=["Validation type", "Mechanism", "Status"],
@@ -832,19 +1399,7 @@ with tab_dq:
     st.markdown("**Landing events (stage stream, consumed by the DAG or the demo reset)**")
     st.dataframe(load_landing_events(), hide_index=True, width="stretch")
 
-    st.subheader("7. Alerting")
-    a1, a2 = st.columns(2)
-    a1.metric("Alert runs (6 days)", len(alerts))
-    a2.metric("Triggered (e-mail sent)", alerts_fired)
-    al_l, al_r = st.columns(2)
-    with al_l:
-        st.markdown("**ALERT_EV_PIPELINE history**")
-        st.dataframe(alerts, hide_index=True, width="stretch")
-    with al_r:
-        st.markdown("**Issues the alert watches (OPS.V_PIPELINE_ISSUES)**")
-        st.dataframe(load_issues(), hide_index=True, width="stretch")
-
-    st.subheader("8. Data quality metrics tracking")
+    st.subheader("7. Data quality metrics tracking")
     st.markdown("**Latest measurement per expectation**")
     st.dataframe(dq, hide_index=True, width="stretch")
     if len(history):
@@ -861,3 +1416,144 @@ with tab_dq:
         "the negative fixture test (documented in the journal; its FAIL measurements appear above).",
         icon=":material/info:",
     )
+
+# ---------- Tab 7: FinOps (what does it cost, what is protected?) ----------
+STATUS_COLOR = {"OK": "#c7e9c0", "WARNING": "#fdd49e", "MISSING": "#fcbba1"}  # traffic light
+# Column -> width of the guardrails table (sums to 100%: no horizontal scroll)
+GUARD_COLS = {"GUARDRAIL": "15%", "SCOPE": "22%", "CONFIGURED": "20%", "CURRENT_VALUE": "11%",
+              "STATUS": "9%", "HOW_TO_CHANGE": "23%"}
+
+with tab_finops:
+    st.caption("Source: SNOWFLAKE.ACCOUNT_USAGE (account level, up to a few hours of latency). "
+               "USD = credits x OPS.COST_PARAMS.CREDIT_PRICE_USD.")
+    with st.spinner("Loading cost data..."):
+        mtd = numeric(load_cost_mtd(), ["CREDITS_MTD", "USD_MTD", "CREDITS_PROJECTED", "USD_PROJECTED"])
+        by_user = numeric(load_cost_by_user(), ["CREDITS", "USD"])
+        per_load = numeric(load_cost_per_load(), ["WAREHOUSE_CREDITS", "DMF_CREDITS", "TOTAL_CREDITS", "USD"])
+        guards = load_guardrails()
+
+    covered = mtd.loc[mtd["GUARDRAIL"] != "None", "CREDITS_MTD"].sum()
+    total_mtd = mtd["CREDITS_MTD"].sum()
+    quota_cfg = guards.loc[guards["GUARDRAIL"].str.startswith("AI quota"), "CONFIGURED"]
+    quota_limit = float(quota_cfg.iloc[0].split()[0]) if len(quota_cfg) and quota_cfg.iloc[0][0].isdigit() else None
+    month = by_user["USAGE_MONTH"].max() if len(by_user) else None
+    ai_month = by_user[(by_user["USAGE_MONTH"] == month)
+                       & (by_user["CATEGORY"].str.startswith("AI") | by_user["CATEGORY"].str.startswith("Development"))
+                       & ~by_user["USER_GROUP"].str.startswith(("EV_INSIGHTS_APP", "Pipeline"))]
+    top_ai = ai_month.groupby("USER_GROUP")["CREDITS"].sum().sort_values(ascending=False)
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Credits this month", f"{total_mtd:,.1f}", f"US$ {mtd['USD_MTD'].sum():,.0f}", delta_color="off")
+    k2.metric("Projected month end", f"{mtd['CREDITS_PROJECTED'].sum():,.1f}",
+              f"US$ {mtd['USD_PROJECTED'].sum():,.0f}", delta_color="off")
+    k3.metric("Spend under a guardrail", f"{100 * covered / total_mtd:.0f}%" if total_mtd else "-")
+    k4.metric("Avg cost per load", f"{per_load['TOTAL_CREDITS'].mean():.3f} cr" if len(per_load) else "-",
+              f"US$ {per_load['USD'].mean():.2f}" if len(per_load) else None, delta_color="off")
+    if quota_limit and len(top_ai):
+        k5.metric("AI quota, top user", f"{100 * top_ai.iloc[0] / quota_limit:.0f}%",
+                  f"{top_ai.index[0]}: {top_ai.iloc[0]:.1f} / {quota_limit:.0f} cr", delta_color="off")
+    else:
+        k5.metric("AI quota, top user", "-")
+
+    # 1. Guardrails
+    st.subheader("1. Guardrails")
+    # st.dataframe cannot wrap text inside cells: static HTML table, full width, wrapped cells
+    cols = [c for c in GUARD_COLS if c in guards.columns]
+    head = "".join(f'<th style="width:{GUARD_COLS[c]}">{html.escape(c.replace("_", " ").title())}</th>' for c in cols)
+    body = "".join(
+        "<tr>" + "".join(
+            f'<td style="background:{STATUS_COLOR.get(r[c], "")}">{html.escape(str(r[c]))}</td>' if c == "STATUS"
+            else f"<td>{html.escape(str(r[c]))}</td>"
+            for c in cols
+        ) + "</tr>"
+        for _, r in guards.iterrows()
+    )
+    st.markdown(
+        '<table class="ev-guards" style="width:100%; table-layout:fixed; border-collapse:collapse; font-size:0.85rem">'
+        f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+        "<style>.ev-guards td, .ev-guards th {white-space:normal; overflow-wrap:anywhere; vertical-align:top;"
+        " padding:6px 8px; border-bottom:1px solid rgba(128,128,128,0.25); text-align:left}</style>",
+        unsafe_allow_html=True,
+    )
+    st.caption("The resource monitor caps only the warehouse. The AI quota blocks a user at the limit (CoCo "
+               "included); the AI budget only e-mails. Queries and agent calls made through the app run as "
+               "Snowflake-managed service users (EV_INSIGHTS_APP below), which a quota cannot select.")
+
+    # 2. Spend by category
+    st.subheader("2. Spend by category")
+    sp_l, sp_r = st.columns([2, 3])
+    with sp_l:
+        st.markdown("**This month and projection**")
+        st.dataframe(mtd[[c for c in mtd.columns if c != "GUARDRAIL"] + ["GUARDRAIL"]], hide_index=True, width="stretch")
+    with sp_r:
+        st.markdown("**Daily credits, last 30 days**")
+        daily = numeric(load_cost_daily(), ["CREDITS"])
+        # One band per day (ordinal axis): wide bars, label "Fri 18" without time; dates out of the Vega spec
+        daily = daily.assign(USAGE_DATE=pd.to_datetime(daily["USAGE_DATE"])).sort_values("USAGE_DATE")
+        daily = daily.assign(DAY=daily["USAGE_DATE"].dt.strftime("%a %d")).drop(columns="USAGE_DATE")
+        st.altair_chart(
+            alt.Chart(daily).mark_bar().encode(
+                x=alt.X("DAY:O", sort=daily["DAY"].unique().tolist(), title=None,
+                        scale=alt.Scale(paddingInner=0.15), axis=alt.Axis(labelAngle=-45, labelFontSize=11)),
+                y=alt.Y("CREDITS:Q", title="Credits", stack=True),
+                color=alt.Color("CATEGORY:N", title=None, legend=alt.Legend(orient="top", columns=3)),
+                tooltip=["DAY", "CATEGORY", alt.Tooltip("CREDITS:Q", format=",.3f")],
+            ).properties(height=320),
+            width="stretch",
+        )
+
+    # 3. Spend per user
+    st.subheader("3. Spend per user")
+    months = sorted(by_user["USAGE_MONTH"].unique(), reverse=True)
+    if months:
+        sel_month = st.selectbox("Month", months, format_func=lambda d: d.strftime("%Y-%m"), key="finops_month")
+        um = by_user[by_user["USAGE_MONTH"] == sel_month]
+        order = um.groupby("USER_GROUP")["CREDITS"].sum().sort_values(ascending=False).index.tolist()
+        # Dates are dropped: datetime.date values are not serializable in the Vega-Lite spec
+        um_chart = um.drop(columns="USAGE_MONTH")
+        totals = um_chart.groupby("USER_GROUP", as_index=False)["CREDITS"].sum()
+        # Thick bars, readable user names; value labels follow the app theme (white on dark)
+        y_user = alt.Y("USER_GROUP:N", sort=order, title=None,
+                       scale=alt.Scale(paddingInner=0.2, paddingOuter=0.1),
+                       axis=alt.Axis(labelFontSize=13, labelLimit=320, labelPadding=8))
+        text_color = "#fafafa" if st.context.theme.type == "dark" else "#31333f"
+        bars = alt.Chart(um_chart).mark_bar().encode(
+            x=alt.X("CREDITS:Q", title="Credits", stack=True, scale=alt.Scale(nice=True)),
+            y=y_user,
+            color=alt.Color("CATEGORY:N", title=None, legend=alt.Legend(orient="top", labelFontSize=12)),
+            tooltip=["USER_GROUP", "CATEGORY", alt.Tooltip("CREDITS:Q", format=",.3f"),
+                     alt.Tooltip("USD:Q", format=",.2f")],
+        )
+        # Total at the end of each bar: users with little spend stay readable
+        labels = alt.Chart(totals).mark_text(align="left", dx=6, fontSize=13, fontWeight="bold",
+                                             color=text_color).encode(
+            x="CREDITS:Q", y=y_user, text=alt.Text("CREDITS:Q", format=",.2f"),
+        )
+        # Height per row (step), not per chart: bars keep their thickness for any number of users
+        st.altair_chart((bars + labels).properties(height=alt.Step(56)), width="stretch")
+        st.dataframe(um.drop(columns="USAGE_MONTH"), hide_index=True, width="stretch")
+        st.caption("Development (CoCo) is the coding assistant used to build the demo, not part of the solution. "
+                   "SYSTEM runs tasks and Dynamic Table refreshes. AI Functions show only the user id.")
+
+    # 4. Cost per load
+    st.subheader("4. Cost per load (Task DAG run)")
+    st.dataframe(per_load, hide_index=True, width="stretch")
+    st.caption("Warehouse = queries of the run's tasks and their Dynamic Table refreshes; DMF = data quality "
+               "measurements in the run's hours (estimate). Transfer to GCS (Iceberg) is in section 6.")
+
+    # 5. AI detail
+    st.subheader("5. AI usage of the solution (last 30 days)")
+    st.dataframe(load_cost_ai(), hide_index=True, width="stretch")
+
+    # 6. Storage and transfer
+    st.subheader("6. Storage and data transfer")
+    stl, str_ = st.columns(2)
+    with stl:
+        st.markdown("**Storage by layer** (Iceberg bytes live in GCS, billed by the cloud provider)")
+        st.dataframe(load_storage(), hide_index=True, width="stretch")
+    with str_:
+        st.markdown("**Data transferred, last 30 days**")
+        st.dataframe(load_transfer(), hide_index=True, width="stretch")
+
+    with st.expander("Cost since EV_DEMO creation (OPS.V_COST_SUMMARY)"):
+        st.dataframe(load_cost(), hide_index=True, width="stretch")

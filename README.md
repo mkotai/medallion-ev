@@ -71,37 +71,50 @@ The run stops with an explicit error when a manual step is missing; fix it and
 resume from that step with `USING (start_step => '<nn>')`
 (`USING (only_step => '<nn>')` runs one step, `DRY_RUN = TRUE` shows the SQL):
 
-| Step | Manual action                                                                                                        |
-| ---- | -------------------------------------------------------------------------------------------------------------------- |
-| `01` | Grant the custom IAM role on the bucket to `STORAGE_GCP_SERVICE_ACCOUNT` (`DESC EXTERNAL VOLUME EV_GCS_ICEBERG_VOL`) |
-| `06` | Verify the alert email in Snowsight (user menu > Settings > Email)                                                   |
-| `08` | Cross-region listing: auto-fulfillment enabled by ORGADMIN, or `enable_auto_fulfillment = 'Y'` in `deploy.sql`       |
+| Step  | Manual action                                                                                                        |
+| ----- | -------------------------------------------------------------------------------------------------------------------- |
+| `01`  | Grant the custom IAM role on the bucket to `STORAGE_GCP_SERVICE_ACCOUNT` (`DESC EXTERNAL VOLUME EV_GCS_ICEBERG_VOL`) |
+| `06`  | Verify the alert email in Snowsight (user menu > Settings > Email)                                                   |
+| `08`  | Cross-region listing: auto-fulfillment enabled by ORGADMIN, or `enable_auto_fulfillment = 'Y'` in `deploy.sql`       |
+| `03c` | Optional county map: Get the free Marketplace listing GZTYZ7P39MY (database name = `census_db`)                      |
+| `14`  | `ai_budget_email` must be the verified e-mail of a user of the account                                               |
 
 Steps (`sql/`, run by `deploy.sql` in this order; each file is a Jinja template
 that receives the config through `USING`):
 
-| #     | Script                       | Role                           | What it does                                                                                                                 |
-| ----- | ---------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
-| `00`  | `00_setup.sql`               | `ACCOUNTADMIN` → `EV_ENGINEER` | Roles, warehouse, database, schemas, Time Travel per layer, resource monitor, Cortex cross-region, tags, `OPS.DEPLOY_CONFIG` |
-| `01`  | `01_external_volume_gcs.sql` | `ACCOUNTADMIN`                 | External volume on GCS + URL and access verification                                                                         |
-| `02`  | `02_bronze.sql`              | `EV_ENGINEER`                  | Stage, file format, Bronze tables, Snowpark ingestion procedure and January load                                             |
-| `03`  | `03_silver.sql`              | `EV_ENGINEER`                  | Silver Dynamic Iceberg Tables, DQ rules catalog and quarantine                                                               |
-| `03b` | `03b_gold_dbt.sql`           | `EV_ENGINEER`                  | dbt project object `GOLD.DBT_EV` (from `dbt_ev/`) + build: Gold star schema, aggregated fact, views, 23 tests                |
-| `04`  | `04_orchestration.sql`       | `EV_ENGINEER`                  | Upload event (stage AUTO_REFRESH on AWS + stream) and Task DAG with finalizer                                                |
-| `05`  | `05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS`                                               |
-| `06`  | `06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`                                                     |
-| `07`  | `07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (credits/USD by service, serverless, Cortex Code, Cortex AI, transfer, storage)                                   |
-| `08`  | `08_share.sql`               | `EV_ENGINEER` → `ACCOUNTADMIN` | Secure share views (salted `vehicle_key`) + Gold shares + private listings (drafts) to `listing_consumer`                    |
-| `09`  | `09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE`                                             |
-| `10`  | `10_semantic.sql`            | `EV_ENGINEER`                  | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries)                                    |
-| `11`  | `11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT`; `USAGE` to `EV_ANALYST`                                                                |
-| `12`  | `12_streamlit_app.sql`       | `EV_ENGINEER`                  | Streamlit app `SEMANTIC.EV_INSIGHTS_APP` (container runtime) from `ev_insights_app/`                                         |
-| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()`                                     |
+| #     | Script                       | Role                           | What it does                                                                                                                         |
+| ----- | ---------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `00`  | `00_setup.sql`               | `ACCOUNTADMIN` → `EV_ENGINEER` | Roles, warehouse, database, schemas, Time Travel per layer, resource monitor, Cortex cross-region, tags, `OPS.DEPLOY_CONFIG`         |
+| `01`  | `01_external_volume_gcs.sql` | `ACCOUNTADMIN`                 | External volume on GCS + URL and access verification                                                                                 |
+| `02`  | `02_bronze.sql`              | `EV_ENGINEER`                  | Stage, file format, Bronze tables, Snowpark ingestion procedure and January load                                                     |
+| `03`  | `03_silver.sql`              | `EV_ENGINEER`                  | Silver Dynamic Iceberg Tables, DQ rules catalog and quarantine                                                                       |
+| `03b` | `03b_gold_dbt.sql`           | `EV_ENGINEER`                  | dbt project object `GOLD.DBT_EV` (from `dbt_ev/`) + build: Gold star schema, aggregated fact, views, 22 tests                        |
+| `03c` | `03c_county_shapes.sql`      | `ACCOUNTADMIN` → `EV_ENGINEER` | `GOLD.DIM_COUNTY_SHAPE`: WA county outlines and centroids for the app map (from `census_db`)                                         |
+| `04`  | `04_orchestration.sql`       | `EV_ENGINEER`                  | Upload event (stage AUTO_REFRESH on AWS + stream) and Task DAG with finalizer                                                        |
+| `05`  | `05_dq_monitoring.sql`       | `EV_ENGINEER`                  | Data Metric Functions + expectations on Bronze/Silver/Gold; `OPS.V_DQ_RESULTS`                                                       |
+| `06`  | `06_alerts.sql`              | `ACCOUNTADMIN` → `EV_ENGINEER` | Email integration + serverless hourly alert over `OPS.V_PIPELINE_ISSUES`                                                             |
+| `07`  | `07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (by service, serverless, Cortex Code, Cortex AI, transfer, storage, month to date, per load, per user)                    |
+| `08`  | `08_share.sql`               | `EV_ENGINEER` → `ACCOUNTADMIN` | Secure share views (salted `vehicle_key`) + Gold shares + private listings (drafts) to `listing_consumer`                            |
+| `09`  | `09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE`                                                     |
+| `10`  | `10_semantic.sql`            | `EV_ENGINEER`                  | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries)                                            |
+| `11`  | `11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT`; `USAGE` to `EV_ANALYST`                                                                        |
+| `12`  | `12_streamlit_app.sql`       | `EV_ENGINEER`                  | Streamlit app `SEMANTIC.EV_INSIGHTS_APP` (container runtime) from `ev_insights_app/`; idle shutdown `app_idle_seconds`               |
+| `14`  | `14_finops_guardrails.sql`   | `ACCOUNTADMIN`                 | AI quota `OPS.EV_AI_QUOTA` (per user, blocks), group budget `OPS.EV_AI_BUDGET`, tag `OPS.FINOPS_GROUP`, `OPS.SP_FINOPS_GUARDRAILS()` |
+| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs after `14`)                           |
 
 The deploy ends with the readiness check (one row per check, PASS / WARN / FAIL:
 snapshots, reconciliation, last DAG run, March staged, tasks, Dynamic Tables,
-alert, Iceberg volume, Semantic View + agent, app, listings). Before a demo:
+alert, Iceberg volume, Semantic View + agent, app, cost guardrails, listings). Before a demo:
 `CALL EV_DEMO.OPS.SP_DEMO_READINESS();` (as `ACCOUNTADMIN` to include listings).
+
+Cost guardrails (step 14): users granted (directly) one of `ai_quota_roles` get
+`ai_quota_monthly_credits` of AI per month (AI Functions, Cortex Agents, CoWork and
+Cortex Code), an e-mail at 80% and 100%, and are blocked at 100%. To release a
+blocked user, raise the limit: `CALL EV_DEMO.OPS.EV_AI_QUOTA!SET_PER_USER_LIMIT(<n>, 'MONTHLY');`
+The group budget sums the same users (tag `OPS.FINOPS_GROUP`) and only notifies.
+The warehouse stays under the resource monitor (step 00). Calls made through the
+app run as Snowflake-managed service users and are not covered by the quota.
+Streamlit apps accept an idle shutdown of 24 h to 7 days only.
 
 Idempotency: tables, stages and shares use `IF NOT EXISTS`; Dynamic Tables and
 tasks use `CREATE OR ALTER` (no reinitialization when unchanged); views,
@@ -125,7 +138,7 @@ To process pending files immediately: `EXECUTE TASK EV_DEMO.OPS.T_INGEST AWAIT;`
 (skipped when nothing is pending). Silver and Gold Dynamic Tables keep
 `TARGET_LAG = DOWNSTREAM`; the DAG refreshes the leaves.
 
-Live demo (app tab 1): **Load March 2023** calls `OPS.SP_DEMO_LOAD_MARCH()` (copy from
+Live demo (app tab "2. Monthly adoption"): **Load March 2023** calls `OPS.SP_DEMO_LOAD_MARCH()` (copy from
 `RAW.EV_DEMO_STAGING` + directory refresh + `EXECUTE TASK`, ~30–60 s end to end);
 **Reset** removes the landing file and calls `OPS.SP_DEMO_RESET_MARCH()` (pauses the
 root task, deletes snapshot 2023-03-31 from Bronze, incremental refresh of the leaves,
