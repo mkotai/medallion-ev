@@ -78,6 +78,7 @@ resume from that step with `USING (start_step => '<nn>')`
 | `08`  | Cross-region listing: auto-fulfillment enabled by ORGADMIN, or `enable_auto_fulfillment = 'Y'` in `deploy.sql`       |
 | `03c` | Optional county map: Get the free Marketplace listing GZTYZ7P39MY (database name = `census_db`)                      |
 | `14`  | `ai_budget_email` must be the verified e-mail of a user of the account                                               |
+| `15`  | Optional charging stations: secret `EV_DEMO.OPS.AFDC_API_KEY` (free NREL key) and Snowflake Postgres in the region, or `charging_enabled = 'false'` |
 
 Steps (`sql/`, run by `deploy.sql` in this order; each file is a Jinja template
 that receives the config through `USING`):
@@ -100,11 +101,12 @@ that receives the config through `USING`):
 | `11`  | `11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT`; `USAGE` to `EV_ANALYST`                                                                        |
 | `12`  | `12_streamlit_app.sql`       | `EV_ENGINEER`                  | Streamlit app `SEMANTIC.EV_INSIGHTS_APP` (container runtime) from `ev_insights_app/`; idle shutdown `app_idle_seconds`               |
 | `14`  | `14_finops_guardrails.sql`   | `ACCOUNTADMIN`                 | AI quota `OPS.EV_AI_QUOTA` (per user, blocks), group budget `OPS.EV_AI_BUDGET`, tag `OPS.FINOPS_GROUP`, `OPS.SP_FINOPS_GUARDRAILS()` |
-| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs after `14`)                           |
+| `15`  | `15_charging_postgres.sql`   | `ACCOUNTADMIN` → `EV_ENGINEER` | Snowflake Postgres `<env_prefix>_PG` + ingress/egress + `BRONZE.SP_LOAD_AFDC_TO_PG()` and daily task `OPS.T_LOAD_AFDC_PG` (AFDC API, CDC demo source) |
+| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs after `14` and `15`)                  |
 
 The deploy ends with the readiness check (one row per check, PASS / WARN / FAIL:
 snapshots, reconciliation, last DAG run, March staged, tasks, Dynamic Tables,
-alert, Iceberg volume, Semantic View + agent, app, cost guardrails, listings). Before a demo:
+alert, Iceberg volume, Semantic View + agent, app, cost guardrails, charging stations Postgres, listings). Before a demo:
 `CALL EV_DEMO.OPS.SP_DEMO_READINESS();` (as `ACCOUNTADMIN` to include listings).
 
 Cost guardrails (step 14): users granted (directly) one of `ai_quota_roles` get
@@ -115,6 +117,21 @@ The group budget sums the same users (tag `OPS.FINOPS_GROUP`) and only notifies.
 The warehouse stays under the resource monitor (step 00). Calls made through the
 app run as Snowflake-managed service users and are not covered by the quota.
 Streamlit apps accept an idle shutdown of 24 h to 7 days only.
+
+Charging stations (step 15, source of the Openflow CDC demo): `BRONZE.SP_LOAD_AFDC_TO_PG()`
+reads every Washington electric station from the AFDC API (`developer.nlr.gov`) once a
+day and writes `afdc.ev_charging_station` (primary key `id`) in the Snowflake Postgres
+instance `<env_prefix>_PG`. For the demo it keeps a random 97–99% of the stations
+(`afdc_sim_min_pct`..`afdc_sim_max_pct`, seed = load date), so every daily load inserts and
+deletes a few percent of the rows; the same day always gives the same sample (re-runs
+change nothing); `0`/`0` copies the source exactly. Run log: `OPS.AFDC_LOAD_RUNS` (and
+`afdc.load_log` in Postgres). Ingress allows only this account's Snowflake egress IPs
+(refreshed monthly by `OPS.T_PG_REFRESH_INGRESS`); TLS is verified against the account's
+Postgres root CA. Suspend/resume the instance outside demos with
+`CALL EV_DEMO.OPS.SP_PG_SET_STATE('SUSPEND' | 'RESUME');` (the load resumes it).
+The instance, its network policy and the integration are **account-level objects**:
+`DROP DATABASE EV_DEMO` does not remove them and the instance keeps billing; remove them
+with `sql/teardown_account_objects.sql` (manual, `ACCOUNTADMIN`).
 
 Idempotency: tables, stages and shares use `IF NOT EXISTS`; Dynamic Tables and
 tasks use `CREATE OR ALTER` (no reinitialization when unchanged); views,

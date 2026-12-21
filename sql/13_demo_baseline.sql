@@ -82,7 +82,8 @@ BEGIN
 
   -- Pipeline objects
   SHOW TASKS IN SCHEMA EV_DEMO.OPS;
-  SELECT COUNT_IF("state" = 'started'), COUNT(*) INTO :n, :m FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  SELECT COUNT_IF("state" = 'started'), COUNT(*) INTO :n, :m FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+    WHERE "name" IN ('T_INGEST', 'T_REFRESH_SILVER', 'T_REFRESH_GOLD', 'T_FINALIZE');
   res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'TASK_DAG', 's', IFF(n = 4 AND m = 4, 'PASS', 'FAIL'),
            'd', n || ' of ' || m || ' tasks started (expected 4)'));
 
@@ -121,6 +122,35 @@ BEGIN
     WHEN OTHER THEN
       res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'COST_GUARDRAILS', 's', 'FAIL', 'd', 'OPS.SP_FINOPS_GUARDRAILS missing: run step 14'));
   END;
+
+  -- EV charging stations in Snowflake Postgres (sql/15, optional)
+  SELECT MAX(IFF(key = 'charging_enabled', value, NULL)), MAX(IFF(key = 'pg_instance', value, NULL))
+    INTO :txt, :consumer FROM EV_DEMO.OPS.DEPLOY_CONFIG;
+  IF (COALESCE(txt, 'false') <> 'true') THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_PG', 's', 'WARN', 'd', 'Disabled (charging_enabled = false or step 15 not run)'));
+  ELSE
+    BEGIN
+      LET st VARCHAR := NULL;
+      IF (CURRENT_ROLE() = 'ACCOUNTADMIN') THEN
+        CALL EV_DEMO.OPS.SP_PG_SET_STATE('STATUS');
+        SELECT MAX($1) INTO :st FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+      END IF;
+      SELECT MAX_BY(status, run_at), MAX(run_at)::VARCHAR, MAX_BY(pg_rows, run_at),
+             DATEDIFF('hour', MAX_BY(run_at, run_at), CURRENT_TIMESTAMP())
+        INTO :txt, :ts, :n, :m FROM EV_DEMO.OPS.AFDC_LOAD_RUNS;
+      LET ip_days NUMBER := (SELECT DATEDIFF('day', CURRENT_TIMESTAMP(), MIN(value:expires::TIMESTAMP_TZ))
+                             FROM TABLE(FLATTEN(PARSE_JSON(SYSTEM$GET_SNOWFLAKE_EGRESS_IP_RANGES()))));
+      res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_PG',
+               's', IFF(txt IS NULL OR txt <> 'OK' OR m > 26 OR ip_days < 30 OR st = 'MISSING', 'FAIL',
+                        IFF(st IS NULL OR st ILIKE 'SUSPEND%', 'WARN', 'PASS')),
+               'd', consumer || ' ' || COALESCE(st, 'state visible to ACCOUNTADMIN only') || '; last load '
+                    || COALESCE(txt, 'none') || ' at ' || COALESCE(ts, '-') || ' (' || COALESCE(n::VARCHAR, '0')
+                    || ' stations); egress IPs expire in ' || ip_days || ' days'));
+    EXCEPTION
+      WHEN OTHER THEN
+        res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_PG', 's', 'FAIL', 'd', 'Step 15 objects missing: ' || SQLERRM));
+    END;
+  END IF;
 
   -- Sharing (listings are visible to ACCOUNTADMIN only)
   SELECT MAX(value) INTO :consumer FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'listing_consumer';

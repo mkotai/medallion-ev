@@ -16,7 +16,7 @@ Status: **OK** = implementado e com evidência testada · **Parcial** = existe, 
 | 2.2 | Silver: limpar, parsear, validar, deduplicar | `sql/03_silver.sql`, Dynamic Iceberg Tables INCREMENTAL, `EV_QUARANTINE`, 11 regras em `GOVERNANCE.DQ_RULES` (incluindo `DUPLICATE_KEY`) | OK |
 | 2.3 | Gold: agregados, dimensões, fatos | `dbt_ev/`: 4 dimensões, fato, bridge, fato agregada (DT incremental) + views | OK |
 | 2.4 | Recursos adequados: Snowpark, dbt, DT, Iceberg | Snowpark (ingestão), dbt (Gold), DT (Silver/Gold), Iceberg (Silver no GCS), com justificativa no journal | OK |
-| 2.5 | **Bônus:** Openflow (Postgres, CDC, fluxo visual) | — | **Pendente (ativa, I3)**: depende de um Postgres acessível; trade-offs já discutidos na comparação de orquestração |
+| 2.5 | **Bônus:** Openflow (Postgres, CDC, fluxo visual) | Passo 15 (`sql/15_charging_postgres.sql`): Snowflake Postgres `EV_PG` com a tabela mestra `afdc.ev_charging_station` (estações de recarga de WA, API AFDC), carga diária com variação de 1–3% para gerar CDC; `wal_level = logical` | **Em andamento (I3)**: fonte Postgres pronta (21/12). Falta o passo 3: deployment do Openflow, conector PostgreSQL CDC até a Bronze, fluxo visual e o documento de trade-offs |
 | 3.1 | DQ: schema | `schema_hash` e dicionário de colunas gravados por arquivo em `EV_SOURCE_FILES`; parser posicional por `fieldName` | **OK (I2, confirmado pelo usuário)**: checagem na aba "6. Data quality": impressão digital por arquivo com status SAME/CHANGED, diff de colunas (ADDED/REMOVED/TYPE_CHANGED), 17 campos da Silver × presentes e KPI de schema. **Escopo:** é visual; não há alerta automático (um schema novo não chega ao e-mail nem bloqueia a carga) |
 | 3.2 | Completeness | Regras `*_MISSING`, DMFs de nulos (Silver e Gold), testes dbt `not_null` | OK |
 | 3.3 | Uniqueness | `DUPLICATE_KEY` na quarentena, DMF de duplicados, dbt `unique` / `unique_combination` | OK |
@@ -71,7 +71,7 @@ Decisão do usuário (13/12) sobre cada gap:
 |---|---|---|---|
 | I1 | Governança no share | 6.3 | **Implantado**: secure views + `vehicle_key` com hash e salt; fato e bridge fora do share |
 | I2 | Checagem de mudança de schema | 3.1 | **Implantado (confirmado pelo usuário)**: comparação do `schema_hash` e diff de colunas na seção Schema da aba "6. Data quality". Sem alerta automático (limitação aceita) |
-| I3 | Openflow (bônus) | 2.5 | **Pendência ativa** |
+| I3 | Openflow (bônus) | 2.5 | **Em andamento**: fonte Postgres implantada (passo 15); conector CDC pendente |
 | I4 | Lint (`sqlfluff`) e testes automatizados | 9.6 | **Ignorar** |
 | I5 | Custo da replicação do listing | 9.7 | **Ignorar** |
 | I6 | `COMMENT` nas colunas da Gold | 1, 8.1 | **Ignorar** |

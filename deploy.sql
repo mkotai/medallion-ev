@@ -22,6 +22,11 @@
 --     Group Metadata with Geometry" (GZTYZ7P39MY) as census_db (step 03c).
 --   * AI guardrails (step 14, runs before the readiness check 13): ai_budget_email
 --     must be the verified e-mail of a user of this account.
+--   * EV charging stations (step 15, optional): Snowflake Postgres available in the
+--     account's region, and secret EV_DEMO.OPS.AFDC_API_KEY (GENERIC_STRING, free NREL
+--     API key from developer.nlr.gov). Otherwise set charging_enabled = 'false'.
+--     Step 15 creates ACCOUNT-level objects (Postgres instance, network policy,
+--     integration) that DROP DATABASE EV_DEMO does not remove: sql/teardown_account_objects.sql.
 -- =============================================================================
 
 {# ---------------------------------------------------------------------------
@@ -49,7 +54,11 @@
   'ai_quota_roles':          'EV_ANALYST,EV_ENGINEER,ACCOUNTADMIN,SYSADMIN',
   'ai_quota_monthly_credits': '100',
   'ai_budget_monthly_credits': '100',
-  'ai_budget_email':         'marlon.kotai@gmail.com'
+  'ai_budget_email':         'marlon.kotai@gmail.com',
+  'charging_enabled':        'true',
+  'env_prefix':              'EV',
+  'afdc_sim_min_pct':        '1',
+  'afdc_sim_max_pct':        '3'
 } %}
 {#
   workspace               Workspace holding this repository (Source/, dbt_ev/, ev_insights_app/).
@@ -80,12 +89,18 @@
                           CALL EV_DEMO.OPS.EV_AI_QUOTA!SET_PER_USER_LIMIT(<higher>, 'MONTHLY').
   ai_budget_monthly_credits Monthly AI credits of the whole group (budget EV_DEMO.OPS.EV_AI_BUDGET, notify only).
   ai_budget_email         Budget and quota admin e-mail (verified). Empty = alert_email.
+  charging_enabled        'true' = step 15: AFDC API -> Snowflake Postgres <env_prefix>_PG, daily task
+                          (source of the Openflow CDC demo). 'false' = skip (readiness WARN).
+  env_prefix              Prefix of the account-level objects of step 15 (<prefix>_PG, <prefix>_PG_INGRESS_POLICY,
+                          <prefix>_AFDC_PG_EAI): set a different one per environment in the same account.
+  afdc_sim_min_pct        Demo churn: each daily load keeps a random (100 - min..max)% of the WA stations
+  afdc_sim_max_pct        (seed = load date), so CDC sees inserts/deletes every day. 0 and 0 = exact copy.
 #}
 
 {% set steps = [
   '00_setup', '01_external_volume_gcs', '02_bronze', '03_silver', '03b_gold_dbt', '03c_county_shapes',
   '04_orchestration', '05_dq_monitoring', '06_alerts', '07_cost_views', '08_share',
-  '09_demo_controls', '10_semantic', '11_agent', '12_streamlit_app', '14_finops_guardrails', '13_demo_baseline'
+  '09_demo_controls', '10_semantic', '11_agent', '12_streamlit_app', '14_finops_guardrails', '15_charging_postgres', '13_demo_baseline'
 ] %}
 {% set start = start_step | default('00') %}
 {% set only = only_step | default('') %}
