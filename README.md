@@ -79,6 +79,7 @@ resume from that step with `USING (start_step => '<nn>')`
 | `03c` | Optional county map: Get the free Marketplace listing GZTYZ7P39MY (database name = `census_db`)                      |
 | `14`  | `ai_budget_email` must be the verified e-mail of a user of the account                                               |
 | `15`  | Optional charging stations: secret `EV_DEMO.OPS.AFDC_API_KEY` (free NREL key) and Snowflake Postgres in the region, or `charging_enabled = 'false'` |
+| `16`  | Optional Openflow CDC: Openflow gen 2 enabled (terms accepted), driver `openflow/postgresql-42.7.10.jar` in the Workspace; first run ~20 min; or `openflow_enabled = 'false'` |
 
 Steps (`sql/`, run by `deploy.sql` in this order; each file is a Jinja template
 that receives the config through `USING`):
@@ -102,11 +103,12 @@ that receives the config through `USING`):
 | `12`  | `12_streamlit_app.sql`       | `EV_ENGINEER`                  | Streamlit app `SEMANTIC.EV_INSIGHTS_APP` (container runtime) from `ev_insights_app/`; idle shutdown `app_idle_seconds`               |
 | `14`  | `14_finops_guardrails.sql`   | `ACCOUNTADMIN`                 | AI quota `OPS.EV_AI_QUOTA` (per user, blocks), group budget `OPS.EV_AI_BUDGET`, tag `OPS.FINOPS_GROUP`, `OPS.SP_FINOPS_GUARDRAILS()` |
 | `15`  | `15_charging_postgres.sql`   | `ACCOUNTADMIN` → `EV_ENGINEER` | Snowflake Postgres `<env_prefix>_PG` + ingress/egress + `BRONZE.SP_LOAD_AFDC_TO_PG()` and daily task `OPS.T_LOAD_AFDC_PG` (AFDC API, CDC demo source) |
-| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs after `14` and `15`)                  |
+| `16`  | `16_openflow_cdc.sql`        | `ACCOUNTADMIN` → `EV_OPENFLOW_ADMIN` → `EV_ENGINEER` | Openflow deployment `<env_prefix>_OPENFLOW`, runtime `<env_prefix>_PG_CDC_RUNTIME` (SMALL S1), PostgreSQL CDC connector `OPENFLOW.<env_prefix>_AFDC_CDC` → `BRONZE_AFDC`; window tasks `OPS.T_OPENFLOW_WINDOW_ON/OFF` |
+| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs after `14`, `15` and `16`)                  |
 
 The deploy ends with the readiness check (one row per check, PASS / WARN / FAIL:
 snapshots, reconciliation, last DAG run, March staged, tasks, Dynamic Tables,
-alert, Iceberg volume, Semantic View + agent, app, cost guardrails, charging stations Postgres, listings). Before a demo:
+alert, Iceberg volume, Semantic View + agent, app, cost guardrails, charging stations Postgres, Openflow CDC, listings). Before a demo:
 `CALL EV_DEMO.OPS.SP_DEMO_READINESS();` (as `ACCOUNTADMIN` to include listings).
 
 Cost guardrails (step 14): users granted (directly) one of `ai_quota_roles` get
@@ -132,6 +134,19 @@ Postgres root CA. Suspend/resume the instance outside demos with
 The instance, its network policy and the integration are **account-level objects**:
 `DROP DATABASE EV_DEMO` does not remove them and the instance keeps billing; remove them
 with `sql/teardown_account_objects.sql` (manual, `ACCOUNTADMIN`).
+
+Openflow CDC (step 16): the Openflow gen 2 PostgreSQL CDC connector `EV_DEMO.OPENFLOW.<env_prefix>_AFDC_CDC`
+replicates `afdc.ev_charging_station` and `afdc.load_log` (publication `ev_afdc_pub`, slot
+`ev_afdc_slot`, replication role `openflow_cdc`) into `EV_DEMO.BRONZE_AFDC`: initial snapshot,
+then logical replication; merges into the destination tables run every minute on
+`<env_prefix>_OPENFLOW_WH` (XSMALL, 60 s auto-suspend) only when changes are waiting. Deletes are
+soft: filter `NOT _SNOWFLAKE_DELETED`. Smallest infrastructure: runtime SMALL tier S1, 1 node; the
+deployment's control pool bills 24 h while it exists (not suspendable). Operating window
+(`openflow_window_*`, default 08:00–20:00 America/Sao_Paulo): `OPS.T_OPENFLOW_WINDOW_ON` resumes
+Postgres and the runtime, `OPS.T_OPENFLOW_WINDOW_OFF` suspends both; changes made outside the
+window wait in the replication slot. Manual control: `CALL EV_DEMO.OPS.SP_OPENFLOW_SET_STATE('SUSPEND' | 'RESUME' | 'STATUS');`.
+The connector is created once; later configuration changes go through the Openflow UI or the gen 2
+config edit workflow. Logs: event table `EV_DEMO.OPENFLOW.EVENTS`.
 
 Idempotency: tables, stages and shares use `IF NOT EXISTS`; Dynamic Tables and
 tasks use `CREATE OR ALTER` (no reinitialization when unchanged); views,

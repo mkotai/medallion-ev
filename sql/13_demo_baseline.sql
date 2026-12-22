@@ -152,6 +152,40 @@ BEGIN
     END;
   END IF;
 
+  -- Openflow CDC Postgres -> BRONZE_AFDC (sql/16, optional). Inside the operating window the
+  -- runtime must be ACTIVE and the connector RUNNING; any load older than 2 h must be in Bronze.
+  SELECT MAX(IFF(key = 'openflow_enabled', value, NULL)), MAX(IFF(key = 'openflow_window_enabled', value, NULL)),
+         MAX(IFF(key = 'openflow_window_start', value, NULL)), MAX(IFF(key = 'openflow_window_end', value, NULL)),
+         MAX(IFF(key = 'openflow_window_tz', value, NULL))
+    INTO :txt, :consumer, :n, :m, :ts FROM EV_DEMO.OPS.DEPLOY_CONFIG;
+  IF (COALESCE(txt, 'false') <> 'true') THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'OPENFLOW_CDC', 's', 'WARN', 'd', 'Disabled (openflow_enabled = false or step 16 not run)'));
+  ELSE
+    BEGIN
+      LET hr NUMBER := HOUR(CONVERT_TIMEZONE(COALESCE(ts, 'America/Sao_Paulo'), CURRENT_TIMESTAMP()));
+      LET in_window BOOLEAN := (COALESCE(consumer, 'false') <> 'true' OR (hr >= n AND hr < m));
+      LET st VARCHAR := NULL;
+      IF (CURRENT_ROLE() = 'ACCOUNTADMIN') THEN
+        CALL EV_DEMO.OPS.SP_OPENFLOW_SET_STATE('STATUS');
+        SELECT MAX($1) INTO :st FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+      END IF;
+      LET pg_last TIMESTAMP_LTZ := (SELECT MAX(run_at) FROM EV_DEMO.OPS.AFDC_LOAD_RUNS WHERE status = 'OK');
+      LET br_last TIMESTAMP_LTZ := (SELECT MAX(run_at) FROM EV_DEMO.BRONZE_AFDC.LOAD_LOG WHERE NOT _SNOWFLAKE_DELETED);
+      LET active NUMBER := (SELECT COUNT_IF(NOT _SNOWFLAKE_DELETED) FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION);
+      LET lagging BOOLEAN := (br_last IS NULL OR (br_last < pg_last AND DATEDIFF('minute', pg_last, CURRENT_TIMESTAMP()) > 120));
+      LET running BOOLEAN := (st ILIKE 'runtime=ACTIVE; connector=RUNNING%');
+      res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'OPENFLOW_CDC',
+               's', IFF(in_window AND (lagging OR (st IS NOT NULL AND NOT running)), 'FAIL',
+                        IFF(st IS NULL OR NOT in_window, 'WARN', 'PASS')),
+               'd', COALESCE(st, 'state visible to ACCOUNTADMIN only') || IFF(in_window, '', ' (outside window ' || n || 'h-' || m || 'h ' || ts || ')')
+                    || '; BRONZE_AFDC ' || active || ' active stations, last load replicated '
+                    || COALESCE(br_last::VARCHAR, 'never') || IFF(lagging, ' (behind Postgres ' || pg_last::VARCHAR || ')', '')));
+    EXCEPTION
+      WHEN OTHER THEN
+        res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'OPENFLOW_CDC', 's', 'FAIL', 'd', 'Step 16 objects missing: ' || SQLERRM));
+    END;
+  END IF;
+
   -- Sharing (listings are visible to ACCOUNTADMIN only)
   SELECT MAX(value) INTO :consumer FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'listing_consumer';
   IF (COALESCE(consumer, '') = '') THEN

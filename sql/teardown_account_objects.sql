@@ -1,11 +1,15 @@
 -- =============================================================================
 -- sql/teardown_account_objects.sql — remove the ACCOUNT-level objects of EV_DEMO
 --   DROP DATABASE EV_DEMO does not remove these, and some keep billing:
---   the Snowflake Postgres instance (24 h) and, from step 16, the Openflow deployment.
---   Order: tasks -> procedures -> instance (its replication slots go with it)
---   -> network policy -> integration -> network rules -> credential secret.
+--   the Openflow deployment (control pool, 24 h), its runtime, and the Snowflake
+--   Postgres instance (24 h).
+--   Order: Openflow (connector stop -> terminate -> drop, runtime, deployment) ->
+--   tasks -> procedures -> Postgres instance (its publication and replication slot
+--   go with it) -> network policy -> integrations -> network rules -> secrets ->
+--   warehouse -> roles.
 --   The NREL API key secret (EV_DEMO.OPS.AFDC_API_KEY) is kept: it is a manual
---   prerequisite and is dropped with the database.
+--   prerequisite and is dropped with the database. BRONZE_AFDC (replicated data)
+--   stays in EV_DEMO.
 -- Run MANUALLY as ACCOUNTADMIN, never from deploy.sql. Set the prefix of the
 -- environment to remove (deploy.sql env_prefix), review, then run all.
 -- =============================================================================
@@ -14,10 +18,50 @@ USE SECONDARY ROLES ALL;  -- DEPLOY_CONFIG is owned by EV_ENGINEER
 SET prefix = 'EV';
 
 -- Inventory first (what will be removed)
+SHOW OPENFLOW DEPLOYMENTS;
+SHOW OPENFLOW RUNTIMES IN ACCOUNT;
+SHOW OPENFLOW CONNECTORS IN ACCOUNT;
 SHOW POSTGRES INSTANCES LIKE 'EV%';
 SHOW NETWORK POLICIES LIKE 'EV%';
 SHOW EXTERNAL ACCESS INTEGRATIONS LIKE 'EV%';
 
+-- Openflow (step 16)
+BEGIN
+  LET p STRING := $prefix;
+  LET conn STRING := 'EV_DEMO.OPENFLOW.' || p || '_AFDC_CDC';
+  ALTER TASK IF EXISTS EV_DEMO.OPS.T_OPENFLOW_WINDOW_ON SUSPEND;
+  ALTER TASK IF EXISTS EV_DEMO.OPS.T_OPENFLOW_WINDOW_OFF SUSPEND;
+  SHOW OPENFLOW CONNECTORS IN SCHEMA EV_DEMO.OPENFLOW;
+  LET st STRING := (SELECT MAX("status") FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())) WHERE "name" = :p || '_AFDC_CDC');
+  IF (st IS NOT NULL) THEN
+    IF (st <> 'STOPPED' AND st <> 'TERMINATED') THEN
+      EXECUTE IMMEDIATE 'ALTER OPENFLOW CONNECTOR ' || conn || ' STOP';
+      SELECT SYSTEM$WAIT_FOR_OPENFLOW_CONNECTOR_STATUS(600, 'STOPPED', :conn);
+    END IF;
+    IF (st <> 'TERMINATED') THEN
+      EXECUTE IMMEDIATE 'ALTER OPENFLOW CONNECTOR ' || conn || ' TERMINATE';
+      SELECT SYSTEM$WAIT_FOR_STABLE_OPENFLOW_CONNECTORS(600, :conn);
+    END IF;
+    EXECUTE IMMEDIATE 'DROP OPENFLOW CONNECTOR ' || conn;
+  END IF;
+  EXECUTE IMMEDIATE 'DROP OPENFLOW RUNTIME IF EXISTS EV_DEMO.OPENFLOW.' || p || '_PG_CDC_RUNTIME';
+  EXECUTE IMMEDIATE 'DROP OPENFLOW DEPLOYMENT IF EXISTS ' || p || '_OPENFLOW';
+  DROP TASK IF EXISTS EV_DEMO.OPS.T_OPENFLOW_WINDOW_ON;
+  DROP TASK IF EXISTS EV_DEMO.OPS.T_OPENFLOW_WINDOW_OFF;
+  DROP PROCEDURE IF EXISTS EV_DEMO.OPS.SP_OPENFLOW_SET_STATE(STRING);
+  DROP PROCEDURE IF EXISTS EV_DEMO.OPS.SP_PG_PREPARE_CDC();
+  EXECUTE IMMEDIATE 'DROP EXTERNAL ACCESS INTEGRATION IF EXISTS ' || p || '_OPENFLOW_PG_EAI';
+  EXECUTE IMMEDIATE 'DROP NETWORK RULE IF EXISTS EV_DEMO.OPENFLOW.' || p || '_OPENFLOW_PG_EGRESS';
+  EXECUTE IMMEDIATE 'DROP WAREHOUSE IF EXISTS ' || p || '_OPENFLOW_WH';
+  DROP SECRET IF EXISTS EV_DEMO.OPS.EV_PG_ADMIN_CRED;
+  DROP SECRET IF EXISTS EV_DEMO.OPS.EV_PG_CDC_PASSWORD;
+  EXECUTE IMMEDIATE 'DROP ROLE IF EXISTS ' || p || '_OPENFLOW_RUNTIME';
+  EXECUTE IMMEDIATE 'DROP ROLE IF EXISTS ' || p || '_OPENFLOW_ADMIN';  -- EV_DEMO.OPENFLOW ownership returns to ACCOUNTADMIN
+  UPDATE EV_DEMO.OPS.DEPLOY_CONFIG SET value = 'false', updated_at = CURRENT_TIMESTAMP() WHERE key = 'openflow_enabled';
+  RETURN 'Removed Openflow objects of prefix ' || p;
+END;
+
+-- Snowflake Postgres (step 15)
 BEGIN
   LET p STRING := $prefix;
   ALTER TASK IF EXISTS EV_DEMO.OPS.T_LOAD_AFDC_PG SUSPEND;
@@ -35,5 +79,5 @@ BEGIN
   DROP SECRET IF EXISTS EV_DEMO.OPS.EV_PG_APP_CRED;
   DROP SECRET IF EXISTS EV_DEMO.OPS.EV_PG_ROOT_CA;
   UPDATE EV_DEMO.OPS.DEPLOY_CONFIG SET value = 'false', updated_at = CURRENT_TIMESTAMP() WHERE key = 'charging_enabled';
-  RETURN 'Removed account-level objects of prefix ' || p;
+  RETURN 'Removed Postgres objects of prefix ' || p;
 END;
