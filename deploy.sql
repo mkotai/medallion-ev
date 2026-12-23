@@ -49,7 +49,7 @@
   'dbt_version':             '1.11.11',
   'compute_pool':            'SYSTEM_COMPUTE_POOL_CPU',
   'listing_consumer':        'LKFNLZD.AR06770',
-  'enable_auto_fulfillment': 'N',
+  'enable_auto_fulfillment': 'Y',
   'update_listings':         'N',
   'steward':                 'EV_ENGINEER',
   'census_db':               'U_S_CENSUS_BLOCK_GROUP_METADATA_WITH_GEOMETRY',
@@ -119,8 +119,12 @@
 {% set start = start_step | default('00') %}
 {% set only = only_step | default('') %}
 
+{# start_step = position in the list above, not text order: '13_demo_baseline' runs last, so
+   resuming from '14', '15' or '16' must still run it (a string comparison '13...' >= '16' skipped it) #}
+{% set ns = namespace(started=false) %}
 {% for s in steps %}
-{% if (only and s.startswith(only)) or (not only and s >= start) %}
+{% if s.startswith(start) %}{% set ns.started = true %}{% endif %}
+{% if (only and s.startswith(only)) or (not only and ns.started) %}
 EXECUTE IMMEDIATE FROM './sql/{{ s }}.sql'
   USING ({% for k, v in cfg.items() %}{{ k }} => '{{ v | replace("'", "''") }}'{{ ', ' if not loop.last }}{% endfor %});
 {% endif %}

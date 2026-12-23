@@ -278,6 +278,9 @@ API_URL = "https://developer.nlr.gov/api/alt-fuel-stations/v1.json"
 FIELDS = ["station_name", "ev_network", "status_code", "street_address", "city", "zip", "state",
           "latitude", "longitude", "ev_level1_evse_num", "ev_level2_evse_num", "ev_dc_fast_num",
           "open_date", "updated_at"]
+# updated_at is stored but not hashed: NREL bumps it in bulk without changing any attribute, which made
+# most stations look changed every day. row_hash = real attribute changes only.
+HASH_FIELDS = [f for f in FIELDS if f != "updated_at"]
 COLS = ["id"] + FIELDS + ["row_hash"]
 DDL = """
 CREATE SCHEMA IF NOT EXISTS afdc;
@@ -326,7 +329,7 @@ def fetch_stations(api_key):
     rows = []
     for st in resp.json().get("fuel_stations", []):
         rec = {"id": int(st["id"]), **{f: st.get(f) for f in FIELDS}}
-        rec["row_hash"] = hashlib.sha256(json.dumps([rec[f] for f in FIELDS], default=str).encode()).hexdigest()
+        rec["row_hash"] = hashlib.sha256(json.dumps([rec[f] for f in HASH_FIELDS], default=str).encode()).hexdigest()
         rows.append(rec)
     return rows
 

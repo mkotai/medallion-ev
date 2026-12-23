@@ -1,0 +1,14 @@
+
+
+
+
+USE ROLE ACCOUNTADMIN;
+
+CREATE SECRET IF NOT EXISTS EV_DEMO.OPS.AFDC_API_KEY
+  TYPE = GENERIC_STRING
+  SECRET_STRING = '<api_key>';
+
+-- Se ele já existir e você quiser trocar o valor:
+-- ALTER SECRET EV_DEMO.OPS.AFDC_API_KEY SET SECRET_STRING = '<nova_chave>';
+
+SHOW SECRETS LIKE 'AFDC_API_KEY' IN SCHEMA EV_DEMO.OPS;   -- deve retornar 1 linha

@@ -12,6 +12,9 @@ import streamlit as st
 st.set_page_config(page_title="EV_DEMO Insights", layout="wide")
 
 conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL"))
+# Every conn.query() passes ttl=0: without it Streamlit keeps its own cache of the result forever,
+# so clearing a load_* cache (auto refresh, demo load/reset) would still return the old rows.
+# Caching is done only by @st.cache_data on the loaders.
 
 MIN_RANGE_SAMPLE = 30  # min vehicles with known range for a model to be ranked
 BRT = "America/Sao_Paulo"  # GMT-3 (no DST since 2019); timestamps shown in tabs 5 and 7
@@ -27,8 +30,7 @@ def numeric(df: pd.DataFrame, cols: list) -> pd.DataFrame:
 @st.cache_data(ttl="1h")
 def load_snapshots() -> pd.DataFrame:
     return conn.query(
-        "SELECT snapshot_date, vehicles FROM EV_DEMO.GOLD.DIM_SNAPSHOT ORDER BY snapshot_date"
-    )
+        "SELECT snapshot_date, vehicles FROM EV_DEMO.GOLD.DIM_SNAPSHOT ORDER BY snapshot_date", ttl=0)
 
 
 @st.cache_data(ttl="1h")
@@ -40,8 +42,7 @@ def load_adoption() -> pd.DataFrame:
         FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY a
         JOIN EV_DEMO.GOLD.DIM_MODEL m USING (model_key)
         GROUP BY 1, 2 ORDER BY 1, 2
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
@@ -62,8 +63,7 @@ def load_make_mom() -> pd.DataFrame:
         JOIN EV_DEMO.GOLD.DIM_MODEL m USING (model_key)
         WHERE s.rk <= 2
         GROUP BY 1 ORDER BY ABS(net_change) DESC LIMIT 5
-        """
-    )
+        """, ttl=0)
 
 
 # Per-snapshot loaders return all snapshots (few rows each) and are filtered in pandas,
@@ -82,14 +82,13 @@ def load_territory_all() -> pd.DataFrame:
         JOIN EV_DEMO.GOLD.V_DIM_CITY c USING (city_key)
         WHERE c.in_wa
         GROUP BY 1, 2 ORDER BY 1, 5 DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
 def load_county_shapes() -> pd.DataFrame:
     # Built by sql/03c_county_shapes.sql; empty when the census listing is not installed
-    return conn.query("SELECT county, geojson, lon, lat FROM EV_DEMO.GOLD.DIM_COUNTY_SHAPE")
+    return conn.query("SELECT county, geojson, lon, lat FROM EV_DEMO.GOLD.DIM_COUNTY_SHAPE", ttl=0)
 
 
 @st.cache_data(ttl="1h")
@@ -108,8 +107,7 @@ def load_range_by_model_all() -> pd.DataFrame:
         GROUP BY 1, 2, 3
         HAVING range_known >= 30
         ORDER BY 1, avg_range_mi DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
@@ -126,8 +124,7 @@ def load_msrp_models_all() -> pd.DataFrame:
         GROUP BY 1, 2, 3, 4
         HAVING vehicles_with_msrp > 0
         ORDER BY 1, avg_msrp_usd
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
@@ -137,8 +134,7 @@ def load_msrp_coverage_all() -> pd.DataFrame:
         SELECT snapshot_date, SUM(msrp_known_cnt) AS with_msrp, SUM(vehicles) AS vehicles
         FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY
         GROUP BY 1
-        """
-    )
+        """, ttl=0)
 
 
 def for_snapshot(df: pd.DataFrame, snapshot_date) -> pd.DataFrame:
@@ -153,8 +149,7 @@ def load_files() -> pd.DataFrame:
                schema_hash,
                CONVERT_TIMEZONE('America/Sao_Paulo', loaded_at)::TIMESTAMP_NTZ AS loaded_at_brt
         FROM EV_DEMO.BRONZE.EV_SOURCE_FILES ORDER BY loaded_at DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -168,8 +163,7 @@ def load_runs() -> pd.DataFrame:
                gold_fact_rows, gold_agg_vehicles, critical_violations, reconciliation_ok,
                failed_tasks, graph_run_group_id
         FROM EV_DEMO.OPS.PIPELINE_RUNS ORDER BY started_at DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -185,8 +179,7 @@ def load_refresh_modes() -> pd.DataFrame:
           ON t.table_schema = h.schema_name AND t.table_name = h.name AND t.is_dynamic = 'YES'
         WHERE h.state = 'SUCCEEDED'
         GROUP BY 1, 2
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -196,8 +189,7 @@ def load_dq() -> pd.DataFrame:
         SELECT table_name, expectation_name, metric, value, status,
                CONVERT_TIMEZONE('America/Sao_Paulo', measurement_time)::TIMESTAMP_NTZ AS measurement_time_brt
         FROM EV_DEMO.OPS.V_DQ_RESULTS ORDER BY status, table_name
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -209,8 +201,7 @@ def load_quarantine() -> pd.DataFrame:
         FROM EV_DEMO.SILVER.EV_QUARANTINE q
         LEFT JOIN EV_DEMO.GOVERNANCE.DQ_RULES r USING (rule_code)
         GROUP BY 1, 2, 3, 4 ORDER BY 1 DESC, 5 DESC
-        """
-    )
+        """, ttl=0)
 
 
 # FinOps loaders read SNOWFLAKE.ACCOUNT_USAGE (slow, hours of latency anyway): cached 6 h
@@ -225,13 +216,14 @@ def clear_data_caches() -> None:
     for name, fn in list(globals().items()):
         if name.startswith("load_") and name not in FINOPS_LOADERS and hasattr(fn, "clear"):
             fn.clear()
+    # Re-baseline the auto refresh watcher: these caches already reflect the change it would detect
+    st.session_state.pop("data_version", None)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
 def load_cost() -> pd.DataFrame:
     return conn.query(
-        "SELECT kind, item, under_resource_monitor, amount, unit, usd FROM EV_DEMO.OPS.V_COST_SUMMARY ORDER BY usd DESC NULLS LAST"
-    )
+        "SELECT kind, item, under_resource_monitor, amount, unit, usd FROM EV_DEMO.OPS.V_COST_SUMMARY ORDER BY usd DESC NULLS LAST", ttl=0)
 
 
 # ---------- Lineage tab (1): business pipeline, native + declared edges ----------
@@ -297,8 +289,7 @@ def load_lineage_edges() -> pd.DataFrame:
         FROM e
         WHERE source_object_database = 'EV_DEMO' AND target_object_database = 'EV_DEMO'
           AND source_object_schema <> 'OPS' AND target_object_schema <> 'OPS'
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
@@ -308,15 +299,13 @@ def load_lineage_objects() -> pd.DataFrame:
         SELECT table_schema || '.' || table_name AS obj, is_iceberg, row_count, last_altered, table_owner, comment
         FROM EV_DEMO.INFORMATION_SCHEMA.TABLES
         WHERE table_schema IN ('BRONZE', 'SILVER', 'GOLD', 'SHARE_VIEWS')
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
 def load_snowsight_base() -> str:
     row = conn.query(
-        "SELECT LOWER(CURRENT_ORGANIZATION_NAME()) AS org, LOWER(CURRENT_ACCOUNT_NAME()) AS acct"
-    ).iloc[0]
+        "SELECT LOWER(CURRENT_ORGANIZATION_NAME()) AS org, LOWER(CURRENT_ACCOUNT_NAME()) AS acct", ttl=0).iloc[0]
     return f"https://app.snowflake.com/{row['ORG']}/{row['ACCT']}/#/data/databases/EV_DEMO/schemas"
 
 
@@ -439,8 +428,7 @@ def render_lineage(edges: list, kinds: dict, focus: str | None) -> None:
 def load_cost_mtd() -> pd.DataFrame:
     return conn.query(
         "SELECT category, guardrail, credits_mtd, usd_mtd, credits_projected, usd_projected "
-        "FROM EV_DEMO.OPS.V_COST_MTD ORDER BY credits_mtd DESC"
-    )
+        "FROM EV_DEMO.OPS.V_COST_MTD ORDER BY credits_mtd DESC", ttl=0)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
@@ -457,16 +445,14 @@ def load_cost_daily() -> pd.DataFrame:
                SUM(credits) AS credits
         FROM EV_DEMO.OPS.V_COST_DAILY
         GROUP BY 1, 2 ORDER BY 1
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
 def load_cost_by_user() -> pd.DataFrame:
     return conn.query(
         "SELECT usage_month, user_group, category, credits, usd FROM EV_DEMO.OPS.V_COST_BY_USER "
-        "ORDER BY usage_month DESC, credits DESC"
-    )
+        "ORDER BY usage_month DESC, credits DESC", ttl=0)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
@@ -474,8 +460,7 @@ def load_cost_per_load() -> pd.DataFrame:
     return conn.query(
         "SELECT CONVERT_TIMEZONE('America/Sao_Paulo', started_at)::TIMESTAMP_NTZ AS started_at_brt, status, "
         "files_loaded, bronze_rows, warehouse_credits, dmf_credits, total_credits, usd "
-        "FROM EV_DEMO.OPS.V_COST_PER_LOAD ORDER BY started_at DESC"
-    )
+        "FROM EV_DEMO.OPS.V_COST_PER_LOAD ORDER BY started_at DESC", ttl=0)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
@@ -490,23 +475,20 @@ def load_guardrails() -> pd.DataFrame:
 def load_cost_ai() -> pd.DataFrame:
     return conn.query(
         "SELECT item, SUM(requests) AS requests, SUM(tokens) AS tokens, SUM(credits) AS credits, SUM(usd) AS usd "
-        "FROM EV_DEMO.OPS.V_COST_CORTEX_AI GROUP BY 1 ORDER BY credits DESC"
-    )
+        "FROM EV_DEMO.OPS.V_COST_CORTEX_AI GROUP BY 1 ORDER BY credits DESC", ttl=0)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
 def load_storage() -> pd.DataFrame:
     return conn.query(
-        "SELECT layer, external_iceberg, tables, rows_, mb FROM EV_DEMO.OPS.V_STORAGE_BY_LAYER ORDER BY mb DESC"
-    )
+        "SELECT layer, external_iceberg, tables, rows_, mb FROM EV_DEMO.OPS.V_STORAGE_BY_LAYER ORDER BY mb DESC", ttl=0)
 
 
 @st.cache_data(ttl=FINOPS_TTL)
 def load_transfer() -> pd.DataFrame:
     return conn.query(
         "SELECT transfer_type, route, SUM(mb_transferred) AS mb FROM EV_DEMO.OPS.V_COST_TRANSFER "
-        "GROUP BY 1, 2 ORDER BY mb DESC"
-    )
+        "GROUP BY 1, 2 ORDER BY mb DESC", ttl=0)
 
 
 
@@ -525,8 +507,7 @@ def load_schema_files() -> pd.DataFrame:
                CASE WHEN prev_hash IS NULL THEN 'BASELINE' WHEN prev_hash = schema_hash THEN 'SAME'
                     ELSE 'CHANGED' END AS vs_previous_file
         FROM f ORDER BY snapshot_date DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -548,8 +529,7 @@ def load_schema_diff() -> pd.DataFrame:
         FROM (SELECT * FROM cols WHERE rn = 1) cur
         FULL OUTER JOIN (SELECT * FROM cols WHERE rn = 2) prev ON cur.field_name = prev.field_name
         ORDER BY IFF(change = 'SAME', 1, 0), field_name
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -568,15 +548,13 @@ def load_expected_fields() -> pd.DataFrame:
                LATERAL FLATTEN(f.columns_meta) c)
         SELECT e.field_name, l.data_type, IFF(l.field_name IS NULL, 'MISSING', 'PRESENT') AS status
         FROM expected e LEFT JOIN latest l USING (field_name) ORDER BY status, e.field_name
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="1h")
 def load_rules() -> pd.DataFrame:
     return conn.query(
-        "SELECT rule_code, severity, dq_dimension, description FROM EV_DEMO.GOVERNANCE.DQ_RULES ORDER BY dq_dimension, severity, rule_code"
-    )
+        "SELECT rule_code, severity, dq_dimension, description FROM EV_DEMO.GOVERNANCE.DQ_RULES ORDER BY dq_dimension, severity, rule_code", ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -602,8 +580,7 @@ def load_orphans() -> pd.DataFrame:
         UNION ALL
         SELECT 'FACT_AGG_MODEL_CITY', 'city_key -> V_DIM_CITY', COUNT(*), COUNT_IF(d.city_key IS NULL)
         FROM EV_DEMO.GOLD.FACT_AGG_MODEL_CITY a LEFT JOIN EV_DEMO.GOLD.V_DIM_CITY d ON a.city_key = d.city_key
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -627,8 +604,7 @@ def load_lineage() -> pd.DataFrame:
         FROM EV_DEMO.BRONZE.EV_SOURCE_FILES f
         LEFT JOIN b USING (load_id) LEFT JOIN s USING (load_id) LEFT JOIN q USING (load_id) LEFT JOIN g USING (load_id)
         ORDER BY f.snapshot_date DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -639,8 +615,7 @@ def load_landing_events() -> pd.DataFrame:
                action, SPLIT_PART(relative_path, '/', -1) AS file_name, ROUND(size / 1e6, 1) AS size_mb,
                graph_run_group_id
         FROM EV_DEMO.OPS.LANDING_EVENTS ORDER BY consumed_at DESC LIMIT 10
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -653,8 +628,7 @@ def load_alert_history() -> pd.DataFrame:
           SCHEDULED_TIME_RANGE_START => DATEADD(day, -6, CURRENT_TIMESTAMP()), RESULT_LIMIT => 1000))
         WHERE name = 'ALERT_EV_PIPELINE' AND state <> 'SCHEDULED'
         ORDER BY scheduled_time DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -664,8 +638,7 @@ def load_issues() -> pd.DataFrame:
         SELECT CONVERT_TIMEZONE('America/Sao_Paulo', detected_at)::TIMESTAMP_NTZ AS detected_brt,
                source, object_name, detail
         FROM EV_DEMO.OPS.V_PIPELINE_ISSUES ORDER BY detected_at DESC
-        """
-    )
+        """, ttl=0)
 
 
 @st.cache_data(ttl="10m")
@@ -679,8 +652,7 @@ def load_dq_history() -> pd.DataFrame:
         FROM SNOWFLAKE.LOCAL.DATA_QUALITY_MONITORING_EXPECTATION_STATUS
         WHERE table_database = 'EV_DEMO'
         ORDER BY measurement_time DESC
-        """
-    )
+        """, ttl=0)
 
 
 # ---------- Live demo controls (tab 2): March/2023 load and reset ----------
@@ -691,8 +663,7 @@ def load_dq_history() -> pd.DataFrame:
 def load_task_graph_url() -> str:
     # Snowsight page of the root task (Graph tab); org/account from the session, so it works in any account
     row = conn.query(
-        "SELECT LOWER(CURRENT_ORGANIZATION_NAME()) AS org, LOWER(CURRENT_ACCOUNT_NAME()) AS acct"
-    ).iloc[0]
+        "SELECT LOWER(CURRENT_ORGANIZATION_NAME()) AS org, LOWER(CURRENT_ACCOUNT_NAME()) AS acct", ttl=0).iloc[0]
     return (f"https://app.snowflake.com/{row['ORG']}/{row['ACCT']}"
             "/#/data/databases/EV_DEMO/schemas/OPS/task/T_INGEST/graph")
 
@@ -780,8 +751,7 @@ def load_dag_run() -> pd.DataFrame:
         FROM h
         WHERE graph_run_group_id = (SELECT graph_run_group_id FROM g)
         QUALIFY ROW_NUMBER() OVER (PARTITION BY name ORDER BY scheduled_time DESC) = 1
-        """
-    )
+        """, ttl=0)
 
 
 def render_dag_run(run: pd.DataFrame) -> None:
@@ -851,6 +821,36 @@ def poll_load() -> None:
         st.caption("File landed: waiting for the stream to trigger the Task DAG...")
     render_dag_run(run)
     st.caption(f"Checked at {pd.Timestamp.now(tz=BRT):%H:%M:%S} (BRT)")
+
+
+def load_data_version() -> str:
+    # Not cached: change token of the Gold tables and the run log. SYSTEM$LAST_CHANGE_COMMIT_TIME is
+    # answered by cloud services (no warehouse), so polling it does not keep the warehouse running.
+    row = conn.query(
+        """
+        SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.DIM_SNAPSHOT') || '|' ||
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.FACT_EV_REGISTRATION') || '|' ||
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.FACT_AGG_MODEL_CITY') || '|' ||
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.OPS.PIPELINE_RUNS') AS v
+        """,
+        ttl=0,
+    )
+    return str(row.iloc[0, 0])
+
+
+@st.fragment(run_every="60s")
+def watch_data_version() -> None:
+    # Auto refresh for loads made outside the app (stage upload, task, SQL CALL): when Gold or the
+    # run log changed since this session last rendered, clear tabs 1-6 caches and rerun the app.
+    try:
+        v = load_data_version()
+    except Exception:  # noqa: BLE001 - a failed check must not break the page; retry next minute
+        return
+    seen = st.session_state.get("data_version")
+    st.session_state["data_version"] = v
+    if seen is not None and v != seen:
+        clear_data_caches()
+        st.rerun(scope="app")
 
 
 # ---------- Ask tab: conversational analytics with the Cortex Agent ----------
@@ -970,6 +970,7 @@ st.title("EV_DEMO - Washington EV Population")
 head_l, head_r = st.columns([4, 1])
 with head_r:
     st.button("Refresh data", icon=":material/refresh:", on_click=st.cache_data.clear)
+    watch_data_version()
 
 snapshots = load_snapshots()
 snap_options = list(snapshots["SNAPSHOT_DATE"])
