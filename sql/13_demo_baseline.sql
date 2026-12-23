@@ -172,7 +172,10 @@ BEGIN
       LET pg_last TIMESTAMP_LTZ := (SELECT MAX(run_at) FROM EV_DEMO.OPS.AFDC_LOAD_RUNS WHERE status = 'OK');
       LET br_last TIMESTAMP_LTZ := (SELECT MAX(run_at) FROM EV_DEMO.BRONZE_AFDC.LOAD_LOG WHERE NOT _SNOWFLAKE_DELETED);
       LET active NUMBER := (SELECT COUNT_IF(NOT _SNOWFLAKE_DELETED) FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION);
-      LET lagging BOOLEAN := (br_last IS NULL OR (br_last < pg_last AND DATEDIFF('minute', pg_last, CURRENT_TIMESTAMP()) > 120));
+      -- 1 min tolerance: LOAD_LOG.run_at is set by Postgres and AFDC_LOAD_RUNS.run_at by Snowflake for the
+      -- same load (they differ by milliseconds); a load missing in Bronze is minutes or hours behind.
+      LET lagging BOOLEAN := (br_last IS NULL OR (br_last < DATEADD('minute', -1, pg_last)
+                                                  AND DATEDIFF('minute', pg_last, CURRENT_TIMESTAMP()) > 120));
       LET running BOOLEAN := (st ILIKE 'runtime=ACTIVE; connector=RUNNING%');
       res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'OPENFLOW_CDC',
                's', IFF(in_window AND (lagging OR (st IS NOT NULL AND NOT running)), 'FAIL',
@@ -183,6 +186,33 @@ BEGIN
     EXCEPTION
       WHEN OTHER THEN
         res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'OPENFLOW_CDC', 's', 'FAIL', 'd', 'Step 16 objects missing: ' || SQLERRM));
+    END;
+  END IF;
+
+  -- Charging stations Silver (sql/17, optional, needs Openflow): both DTs ACTIVE + INCREMENTAL,
+  -- change tracking still on the Openflow-owned Bronze, Bronze = Silver + CRITICAL quarantine.
+  SELECT MAX(IFF(key = 'openflow_enabled', value, NULL)) INTO :txt FROM EV_DEMO.OPS.DEPLOY_CONFIG;
+  IF (COALESCE(txt, 'false') <> 'true') THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_SILVER', 's', 'WARN', 'd', 'Disabled (openflow_enabled = false or step 17 not run)'));
+  ELSE
+    BEGIN
+      SHOW DYNAMIC TABLES LIKE 'EV_%STATION%' IN SCHEMA EV_DEMO.SILVER;
+      LET dts NUMBER := (SELECT COUNT_IF("scheduling_state" = 'ACTIVE' AND "refresh_mode" = 'INCREMENTAL')
+                           FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())));
+      SHOW TABLES LIKE 'EV_CHARGING_STATION' IN SCHEMA EV_DEMO.BRONZE_AFDC;
+      LET ct VARCHAR := (SELECT MAX("change_tracking") FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())));
+      LET b NUMBER := (SELECT COUNT(*) FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION);
+      LET sv NUMBER := (SELECT COUNT(*) FROM EV_DEMO.SILVER.EV_CHARGING_STATION);
+      LET act NUMBER := (SELECT COUNT_IF(is_active) FROM EV_DEMO.SILVER.EV_CHARGING_STATION);
+      LET crit NUMBER := (SELECT COUNT(DISTINCT station_id) FROM EV_DEMO.SILVER.EV_STATION_QUARANTINE WHERE excluded_from_silver);
+      LET ok BOOLEAN := (dts = 2 AND ct = 'ON' AND b = sv + crit);
+      res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_SILVER', 's', IFF(ok, 'PASS', 'FAIL'),
+               'd', dts || '/2 DTs active+incremental; Bronze change tracking ' || COALESCE(ct, '?')
+                    || '; bronze ' || b || ' = silver ' || sv || ' + critical ' || crit || ' (' || act || ' active)'
+                    || IFF(ok, '', ' -> re-run deploy.sql USING (only_step => ''17'')')));
+    EXCEPTION
+      WHEN OTHER THEN
+        res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_SILVER', 's', 'FAIL', 'd', 'Step 17 objects missing: ' || SQLERRM));
     END;
   END IF;
 
