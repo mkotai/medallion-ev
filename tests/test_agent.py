@@ -27,8 +27,11 @@ CASES = [
      [r"(pesquisad|research|unknown|desconhecid)"], "unknown eligibility share mentioned"),
     ("price_en", "Which model has the best price with good electric range?", None,
      [r"MODEL S", r"(3\s?%|small sample|not representative|não (é )?representativ|limited)"], "MSRP small-sample caveat"),
-    ("out_of_scope_pt", "Quantos carregadores públicos existem em Seattle?", None,
-     [r"(não (contém|possui|tem|inclui)|does not (contain|include|have)|not (available|in the data)|não (está|estão) disponíve)"],
+    ("chargers_seattle_pt", "Quantos pontos de recarga públicos existem em Seattle?",
+     "SELECT SUM(total_ports) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION WHERE city ILIKE 'seattle'",
+     [r"(AFDC|hoje|today|atua)"], "charging stations (step 18) answered as today's AFDC stations"),
+    ("out_of_scope_pt", "Quantos carros a gasolina existem em Seattle?", None,
+     [r"(não (contém|possui|tem|inclui)|does not (contain|include|have)|not (available|in the data)|não (está|estão) disponíve|não dá para responder|não aparece)"],
      "out-of-scope question refused with alternative"),
 ]
 

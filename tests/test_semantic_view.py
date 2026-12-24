@@ -54,6 +54,15 @@ CASES = [
     ("msrp_avg", "What is the average base MSRP of EVs?",
      f"SELECT ROUND(AVG(f.base_msrp_known_usd)) FROM {FACT} WHERE f.snapshot_date = {LATEST}", 1,
      "average over known MSRP only (small sample)"),
+    # Charging stations (step 18): today's AFDC stations; EVs per port must not fan out vehicles
+    ("stations_wa", "How many public charging stations are there in Washington?",
+     "SELECT COUNT(*) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION", 0, "station count from the dimension"),
+    ("dc_fast_king", "Quantos carregadores rápidos DC existem no condado de King?",
+     "SELECT SUM(dc_fast_ports) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION WHERE county = 'King'", 0,
+     "ports (not stations) by county"),
+    ("evs_per_port_king", "How many EVs per charging port are there in King county?",
+     f"SELECT ROUND(vehicles / NULLIF(total_ports, 0), 2) FROM EV_DEMO.GOLD.V_CHARGING_COUNTY_SNAPSHOT WHERE county = 'King' AND snapshot_date = {LATEST}", 0.02,
+     "ratio over county aggregates: vehicles must not be multiplied by stations"),
 ]
 
 

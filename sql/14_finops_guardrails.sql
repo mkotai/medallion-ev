@@ -143,8 +143,15 @@ BEGIN
       'h', 'Run deploy.sql step 14'));
   END IF;
 
-  DESCRIBE AGENT EV_DEMO.SEMANTIC.EV_ASSISTANT;
-  SELECT PARSE_JSON(MAX("agent_spec")):orchestration:budget::STRING INTO :txt FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  -- The agent (step 11) runs after this step in a first deploy: missing agent = MISSING, not an error
+  txt := NULL;
+  BEGIN
+    DESCRIBE AGENT EV_DEMO.SEMANTIC.EV_ASSISTANT;
+    SELECT PARSE_JSON(MAX("agent_spec")):orchestration:budget::STRING INTO :txt FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+  EXCEPTION
+    WHEN OTHER THEN
+      txt := NULL;
+  END;
   res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('g', 'Agent budget EV_ASSISTANT', 's', 'Each answer of the Ask (AI) chat',
     'c', COALESCE(txt, 'none'), 'v', '-', 'st', IFF(txt IS NULL, 'MISSING', 'OK'), 'h', 'sql/11_agent.sql orchestration.budget'));
 

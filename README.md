@@ -21,7 +21,8 @@ Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 | Silver    | `SILVER.EV_VEHICLE`, `SILVER.EV_VEHICLE_UTILITY`                                                                                                  | Iceberg on GCS (`EV_GCS_ICEBERG_VOL`) | Dynamic Table, `INCREMENTAL`            |
 | Silver DQ | `SILVER.EV_QUARANTINE`, `GOVERNANCE.DQ_RULES`                                                                                                     | Native                                | Dynamic Table, `INCREMENTAL`            |
 | Bronze (CDC) | `BRONZE_AFDC.EV_CHARGING_STATION`, `BRONZE_AFDC.LOAD_LOG` (AFDC charging stations from Snowflake Postgres)                                    | Native (Openflow-owned)               | Openflow PostgreSQL CDC, soft deletes   |
-| Silver (CDC) | `SILVER.EV_CHARGING_STATION` (+ DQ `SILVER.EV_STATION_QUARANTINE`, native)                                                                    | Iceberg on GCS (`EV_GCS_ICEBERG_VOL`) | Dynamic Table, `INCREMENTAL`, 15 min    |
+| Silver (CDC) | `SILVER.EV_CHARGING_STATION` (+ DQ `SILVER.EV_STATION_QUARANTINE`, native)                                                                    | Iceberg on GCS (`EV_GCS_ICEBERG_VOL`) | Dynamic Table, `INCREMENTAL`, `DOWNSTREAM` |
+| Gold (CDC) | `DIM_CHARGING_STATION`, `FACT_CHARGING_COUNTY`, `V_CHARGING_COUNTY_SNAPSHOT` (dbt, tag `charging`)                                             | Native                                | dbt → Dynamic Table, `INCREMENTAL`, 15 min |
 | Gold      | `DIM_MODEL`, `DIM_GEOGRAPHY`, `DIM_UTILITY`, `DIM_SNAPSHOT`, `FACT_EV_REGISTRATION`, `BRIDGE_REGISTRATION_UTILITY`, `FACT_AGG_MODEL_CITY` + views | Native                                | dbt → Dynamic Table, `INCREMENTAL`      |
 
 Key decisions (details and trade-offs in `docs/cortex_code_journey/`):
@@ -100,22 +101,25 @@ that receives the config through `USING`):
 | `07`  | `07_cost_views.sql`          | `EV_ENGINEER`                  | Cost views (by service, serverless, Cortex Code, Cortex AI, transfer, storage, month to date, per load, per user)                    |
 | `08`  | `08_share.sql`               | `EV_ENGINEER` → `ACCOUNTADMIN` | Secure share views (salted `vehicle_key`) + Gold shares + private listings (drafts) to `listing_consumer`                            |
 | `09`  | `09_demo_controls.sql`       | `EV_ENGINEER`                  | Live-demo controls: staged March file, load/reset procedures, `OPS.V_DEMO_STATE`                                                     |
-| `10`  | `10_semantic.sql`            | `EV_ENGINEER`                  | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries)                                            |
-| `11`  | `11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT`; `USAGE` to `EV_ANALYST`                                                                        |
 | `12`  | `12_streamlit_app.sql`       | `EV_ENGINEER`                  | Streamlit app `SEMANTIC.EV_INSIGHTS_APP` (container runtime) from `ev_insights_app/`; idle shutdown `app_idle_seconds`               |
 | `14`  | `14_finops_guardrails.sql`   | `ACCOUNTADMIN`                 | AI quota `OPS.EV_AI_QUOTA` (per user, blocks), group budget `OPS.EV_AI_BUDGET`, tag `OPS.FINOPS_GROUP`, `OPS.SP_FINOPS_GUARDRAILS()` |
 | `15`  | `15_charging_postgres.sql`   | `ACCOUNTADMIN` → `EV_ENGINEER` | Snowflake Postgres `<env_prefix>_PG` + ingress/egress + `BRONZE.SP_LOAD_AFDC_TO_PG()` and daily task `OPS.T_LOAD_AFDC_PG` (AFDC API, CDC demo source) |
 | `16`  | `16_openflow_cdc.sql`        | `ACCOUNTADMIN` → `EV_OPENFLOW_ADMIN` → `EV_ENGINEER` | Openflow deployment `<env_prefix>_OPENFLOW`, runtime `<env_prefix>_PG_CDC_RUNTIME` (SMALL S1), PostgreSQL CDC connector `OPENFLOW.<env_prefix>_AFDC_CDC` → `BRONZE_AFDC`; window tasks `OPS.T_OPENFLOW_WINDOW_ON/OFF` |
 | `17`  | `17_charging_silver.sql`     | `ACCOUNTADMIN` → `EV_ENGINEER` | `SELECT` + `CHANGE_TRACKING` on the Openflow-owned Bronze; station DQ rules; `SILVER.EV_CHARGING_STATION` (Iceberg) + `SILVER.EV_STATION_QUARANTINE` (skipped when `openflow_enabled = 'false'`) |
-| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs after `14` to `17`)                  |
+| `18`  | `18_charging_gold.sql`       | `EV_ENGINEER`                  | dbt `build --select tag:charging --vars "{charging_gold: true}"`: `GOLD.DIM_CHARGING_STATION`, `GOLD.FACT_CHARGING_COUNTY`, `GOLD.V_CHARGING_COUNTY_SNAPSHOT` (skipped without Openflow or county shapes) |
+| `19`  | `19_charging_demo.sql`       | `ACCOUNTADMIN` → `EV_ENGINEER` | Live CDC demo: `OPS.SP_OPENFLOW_STATUS()` (read-only state for the app) and `OPS.SP_DEMO_AFDC_CHANGE('SIMULATE' \| 'RESTORE')` (refused outside the Openflow window) |
+| `10`  | `10_semantic.sql`            | `EV_ENGINEER`                  | Semantic View `SEMANTIC.EV_REGISTRATIONS_SV` (semi-additive metrics, 15 verified queries; + charging tables, metrics and 6 VQRs when step 18 built them)                                            |
+| `11`  | `11_agent.sql`               | `EV_ENGINEER`                  | Cortex Agent `SEMANTIC.EV_ASSISTANT` (charging stations in scope when the Semantic View has them); `USAGE` to `EV_ANALYST`                                                                        |
+| `13`  | `13_demo_baseline.sql`       | `EV_ENGINEER`                  | February load through the Task DAG (demo baseline Jan + Feb) + `OPS.SP_DEMO_READINESS()` (runs last)                  |
 
 The deploy ends with the readiness check (one row per check, PASS / WARN / FAIL:
 snapshots, reconciliation, last DAG run, March staged, tasks, Dynamic Tables,
 alert, Iceberg volume, Semantic View + agent, app, cost guardrails, charging stations Postgres, Openflow CDC,
-charging stations Silver, listings: 15 checks). Before a demo:
+charging stations Silver, charging stations Gold, listings: 16 checks). Before a demo:
 `CALL EV_DEMO.OPS.SP_DEMO_READINESS();` (as `ACCOUNTADMIN` to include listings).
-`start_step` follows the order of the step list (not text order), so resuming from `14`–`17`
-still ends with `13`.
+`start_step` follows the order of the step list (not text order): 09, 12, 14–19, 10, 11, 13.
+Semantic View and agent (10, 11) run after the charging Gold (18) so they include it when it exists;
+each one checks at run time and creates the variant without charging otherwise.
 
 Cost guardrails (step 14): users granted (directly) one of `ai_quota_roles` get
 `ai_quota_monthly_credits` of AI per month (AI Functions, Cortex Agents, CoWork and
@@ -158,13 +162,32 @@ Charging stations Silver (step 17): `SILVER.EV_CHARGING_STATION` is an increment
 Table over `BRONZE_AFDC.EV_CHARGING_STATION`, one row per station, **removed stations kept**
 (`is_active = FALSE`, `removed_at`) so the CDC deletes stay visible; ports per level, `total_ports`,
 `charger_class`, `location_wkt`. NREL `updated_at` is not carried, and it is also out of the
-source `row_hash` (step 15), because NREL bumps it in bulk without attribute changes.
-`TARGET_LAG = '15 minutes'` until a Gold reads it (then `DOWNSTREAM`). DQ: 6 station rules in
+source `row_hash` (step 15), because NREL bumps it in bulk without attribute changes. DQ: 6 station rules in
 `GOVERNANCE.DQ_RULES` (CRITICAL: id missing, coordinates outside WA; WARNING: no ports, state not
 WA, status unmapped, name missing) in `SILVER.EV_STATION_QUARANTINE`, one `UNION ALL` branch per
 rule: `LATERAL FLATTEN` in an incremental DT over this CDC table fails with an internal error.
 The Bronze table belongs to the Openflow runtime role: step 17 grants `SELECT` to `EV_ENGINEER` and
 sets `CHANGE_TRACKING`; re-run it if the connector recreates the table (check `CHARGING_SILVER`).
+The Silver is `TARGET_LAG = DOWNSTREAM`: the charging Gold (step 18, 15 minutes) drives its refresh.
+
+Charging stations Gold (step 18, dbt models with tag `charging`): `DIM_CHARGING_STATION` (one row per
+active station; county by geometry: distance to each `DIM_COUNTY_SHAPE` outline, `county_match` =
+`CONTAINS` or `NEAREST` for points on the coast or border), `FACT_CHARGING_COUNTY` (stations and
+ports per county) and the view `V_CHARGING_COUNTY_SNAPSHOT` (EVs per snapshot x county vs stations,
+`evs_per_port`, `evs_per_dc_fast_port`; all 39 counties). Demo simplification: the 2023 registration
+snapshots are compared with **today's** AFDC stations, without period adjustment. The models are
+disabled in the main build (`var('charging_gold', false)`), because step 03b runs before the
+stations and the county shapes exist; step 18 builds them. Skipped (readiness WARN) without Openflow
+or without the census listing.
+
+Charging stations in the consumption layer: app tab 3 map gains **Chargers**, **Fast chargers** and
+**EVs per charger** (`V_CHARGING_COUNTY_SNAPSHOT`, full card on hover); app tab **8. Charging stations
+(CDC)** shows the live flow (AFDC API → Postgres → Openflow → Bronze → Silver → Gold), KPIs (CDC latency,
+Postgres = Bronze = Silver = Gold, window), changes per load, latest inserts/deletes and the station
+quarantine, plus **Simulate a change at the source** / **Restore today's data** (step 19). Semantic View:
+`charging_by_county` (EVs already aggregated per county, so EVs per charger never fans out) and
+`charging_stations`; 6 charging verified queries (2 onboarding); agent instructions say stations are
+today's AFDC data and EVs per charger is an approximation.
 
 Idempotency: tables, stages and shares use `IF NOT EXISTS`; Dynamic Tables and
 tasks use `CREATE OR ALTER` (no reinitialization when unchanged); views,

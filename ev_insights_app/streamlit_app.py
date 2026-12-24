@@ -86,6 +86,22 @@ def load_territory_all() -> pd.DataFrame:
 
 
 @st.cache_data(ttl="1h")
+def load_charging_county_all() -> pd.DataFrame:
+    # Built by sql/18_charging_gold.sql (dbt tag charging): today's AFDC stations per county against
+    # the EVs of each snapshot. Missing when Openflow is off or the census listing is absent.
+    try:
+        return conn.query(
+            """
+            SELECT snapshot_date, county, stations, total_ports, dc_fast_ports,
+                   ROUND(evs_per_port, 2) AS evs_per_port, ROUND(evs_per_dc_fast_port, 2) AS evs_per_dc_fast_port
+            FROM EV_DEMO.GOLD.V_CHARGING_COUNTY_SNAPSHOT
+            """, ttl=0)
+    except Exception:  # noqa: BLE001 - optional layer: the map falls back to EVs only
+        return pd.DataFrame(columns=["SNAPSHOT_DATE", "COUNTY", "STATIONS", "TOTAL_PORTS", "DC_FAST_PORTS",
+                                     "EVS_PER_PORT", "EVS_PER_DC_FAST_PORT"])
+
+
+@st.cache_data(ttl="1h")
 def load_county_shapes() -> pd.DataFrame:
     # Built by sql/03c_county_shapes.sql; empty when the census listing is not installed
     return conn.query("SELECT county, geojson, lon, lat FROM EV_DEMO.GOLD.DIM_COUNTY_SHAPE", ttl=0)
@@ -831,7 +847,10 @@ def load_data_version() -> str:
         SELECT SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.DIM_SNAPSHOT') || '|' ||
                SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.FACT_EV_REGISTRATION') || '|' ||
                SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.FACT_AGG_MODEL_CITY') || '|' ||
-               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.OPS.PIPELINE_RUNS') AS v
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.OPS.PIPELINE_RUNS') || '|' ||
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.GOLD.FACT_CHARGING_COUNTY') || '|' ||
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.SILVER.EV_CHARGING_STATION') || '|' ||
+               SYSTEM$LAST_CHANGE_COMMIT_TIME('EV_DEMO.OPS.AFDC_LOAD_RUNS') AS v
         """,
         ttl=0,
     )
@@ -849,6 +868,138 @@ def watch_data_version() -> None:
     seen = st.session_state.get("data_version")
     st.session_state["data_version"] = v
     if seen is not None and v != seen:
+        clear_data_caches()
+        st.rerun(scope="app")
+
+
+# ---------- Tab 8: charging stations CDC (AFDC -> Postgres -> Openflow -> Bronze -> Silver -> Gold) ----------
+
+@st.cache_data(ttl="10m")
+def load_afdc_runs() -> pd.DataFrame:
+    # Source side (Snowflake log of each AFDC -> Postgres load) + arrival of the same load in Bronze
+    # (Postgres afdc.load_log replicated by Openflow): latency = Bronze insert time - Postgres run time
+    return conn.query(
+        """
+        SELECT CONVERT_TIMEZONE('America/Sao_Paulo', r.run_at)::TIMESTAMP_NTZ AS run_at_brt,
+               r.load_date, r.status, r.stations_read, r.kept, r.inserted, r.updated, r.deleted, r.pg_rows,
+               DATEDIFF('second', CONVERT_TIMEZONE('UTC', l.run_at)::TIMESTAMP_NTZ, l._snowflake_inserted_at)
+                 AS replication_s
+        FROM EV_DEMO.OPS.AFDC_LOAD_RUNS r
+        LEFT JOIN EV_DEMO.BRONZE_AFDC.LOAD_LOG l
+          ON l.load_date = r.load_date AND ABS(DATEDIFF('second', l.run_at, r.run_at)) < 60
+        -- Two loads seconds apart on the same date: keep the closest log row for each run
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY r.run_at ORDER BY ABS(DATEDIFF('millisecond', l.run_at, r.run_at))) = 1
+        ORDER BY r.run_at DESC LIMIT 30
+        """, ttl=0)
+
+
+@st.cache_data(ttl="10m")
+def load_station_changes() -> pd.DataFrame:
+    # Latest CDC events seen in Silver: new stations (cdc_inserted_at) and soft deletes (removed_at)
+    return conn.query(
+        """
+        SELECT IFF(is_active, 'INSERT', 'DELETE') AS change,
+               CONVERT_TIMEZONE('UTC', 'America/Sao_Paulo', COALESCE(removed_at, cdc_inserted_at))::TIMESTAMP_NTZ
+                 AS applied_brt,
+               station_id, station_name, ev_network, city, total_ports, charger_class
+        FROM EV_DEMO.SILVER.EV_CHARGING_STATION
+        WHERE COALESCE(removed_at, cdc_inserted_at) >= DATEADD('day', -2, CURRENT_TIMESTAMP())
+        ORDER BY applied_brt DESC LIMIT 200
+        """, ttl=0)
+
+
+@st.cache_data(ttl="10m")
+def load_station_quarantine() -> pd.DataFrame:
+    return conn.query(
+        """
+        SELECT q.rule_code, q.severity, r.description, COUNT(*) AS stations
+        FROM EV_DEMO.SILVER.EV_STATION_QUARANTINE q
+        LEFT JOIN EV_DEMO.GOVERNANCE.DQ_RULES r USING (rule_code)
+        GROUP BY 1, 2, 3 ORDER BY 2, 4 DESC
+        """, ttl=0)
+
+
+def load_cdc_state() -> dict:
+    # Not cached: drives the live flow, the buttons and the progress poll
+    counts = conn.query(
+        """
+        SELECT (SELECT pg_rows FROM EV_DEMO.OPS.AFDC_LOAD_RUNS ORDER BY run_at DESC LIMIT 1) AS pg_rows,
+               (SELECT COUNT_IF(NOT _snowflake_deleted) FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION) AS bronze,
+               (SELECT COUNT_IF(is_active) FROM EV_DEMO.SILVER.EV_CHARGING_STATION) AS silver,
+               (SELECT COUNT(*) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION) AS gold,
+               (SELECT MAX(started_at) FROM EV_DEMO.OPS.DEMO_ACTIONS
+                 WHERE action LIKE 'AFDC_%' AND status = 'OK') AS last_action_at,
+               (SELECT MAX(IFF(key = 'openflow_window_start', value, NULL)) FROM EV_DEMO.OPS.DEPLOY_CONFIG) AS w_start,
+               (SELECT MAX(IFF(key = 'openflow_window_end', value, NULL)) FROM EV_DEMO.OPS.DEPLOY_CONFIG) AS w_end,
+               (SELECT MAX(IFF(key = 'openflow_window_enabled', value, NULL)) FROM EV_DEMO.OPS.DEPLOY_CONFIG) AS w_on,
+               HOUR(CONVERT_TIMEZONE('America/Sao_Paulo', CURRENT_TIMESTAMP())) AS hour_brt
+        """, ttl=0).iloc[0].to_dict()
+    refresh = conn.query(
+        """
+        SELECT name, MAX_BY(state, refresh_start_time) AS state,
+               CONVERT_TIMEZONE('America/Sao_Paulo', MAX(refresh_end_time))::TIMESTAMP_NTZ AS last_refresh_brt
+        FROM TABLE(EV_DEMO.INFORMATION_SCHEMA.DYNAMIC_TABLE_REFRESH_HISTORY(RESULT_LIMIT => 500))
+        WHERE name IN ('EV_CHARGING_STATION', 'DIM_CHARGING_STATION', 'FACT_CHARGING_COUNTY')
+        GROUP BY name
+        """, ttl=0)
+    try:
+        status = conn.session().sql("CALL EV_DEMO.OPS.SP_OPENFLOW_STATUS()").collect()[0][0]
+    except Exception:  # noqa: BLE001 - shown as unknown in the flow
+        status = ""
+    parts = dict(p.split("=", 1) for p in status.split("; ") if "=" in p)
+    w_on = str(counts["W_ON"]).lower() == "true"
+    in_window = (not w_on) or (int(counts["W_START"]) <= int(counts["HOUR_BRT"]) < int(counts["W_END"]))
+    return {**counts, "RUNTIME": parts.get("runtime", "?"), "CONNECTOR": parts.get("connector", "?"),
+            "PG_STATE": parts.get("postgres", "?"), "IN_WINDOW": in_window,
+            "REFRESH": {r["NAME"]: r for _, r in refresh.iterrows()}}
+
+
+def cdc_flow_dot(s: dict) -> str:
+    def color(ok):
+        return "#c7e9c0" if ok else "#fcbba1"
+    synced = s["BRONZE"] == s["PG_ROWS"]
+    ref = s["REFRESH"]
+
+    def dt(name):
+        r = ref.get(name)
+        return (r["STATE"] if r is not None else "?"), (f"{r['LAST_REFRESH_BRT']:%H:%M}" if r is not None else "-")
+    sil_state, sil_t = dt("EV_CHARGING_STATION")
+    gold_state, gold_t = dt("DIM_CHARGING_STATION")
+    nodes = [
+        ("API", "AFDC API\n(NREL)", True),
+        ("TASK", "T_LOAD_AFDC_PG\ndaily 06:00 PST", True),
+        ("PG", f"Postgres EV_PG\n{s['PG_STATE']}\n{int(s['PG_ROWS']):,} stations", s["PG_STATE"] == "READY"),
+        ("OF", f"Openflow CDC\nruntime {s['RUNTIME']}\nconnector {s['CONNECTOR']}",
+         s["RUNTIME"] == "ACTIVE" and s["CONNECTOR"] == "RUNNING"),
+        ("BR", f"BRONZE_AFDC\n{int(s['BRONZE']):,} active", synced),
+        ("SI", f"SILVER\n{int(s['SILVER']):,} active\n{sil_state} {sil_t}", s["SILVER"] == s["BRONZE"]),
+        ("GO", f"GOLD\n{int(s['GOLD']):,} stations\n{gold_state} {gold_t}", s["GOLD"] == s["SILVER"]),
+    ]
+    body = " ".join(f'"{k}" [label="{lbl}", fillcolor="{color(ok)}"];' for k, lbl, ok in nodes)
+    edges = ' "API" -> "TASK" -> "PG" -> "OF" -> "BR" -> "SI" -> "GO";'
+    return ("digraph { rankdir=LR; node [shape=box, style=\"rounded,filled\", fontname=Helvetica, fontsize=10]; "
+            + body + edges + " }")
+
+
+def afdc_change(mode: str) -> None:
+    res = conn.session().sql(f"CALL EV_DEMO.OPS.SP_DEMO_AFDC_CHANGE('{mode}')").collect()[0][0]
+    st.session_state["afdc_msg"] = (mode, res)
+    clear_data_caches()
+
+
+@st.fragment(run_every=10)
+def poll_cdc() -> None:
+    # While a simulated change travels: Postgres -> Bronze (~1 min) -> Silver -> Gold (<= 15 min)
+    s = load_cdc_state()
+    cols = st.columns(4)
+    for c, (label, key) in zip(cols, [("Postgres", "PG_ROWS"), ("Bronze", "BRONZE"), ("Silver", "SILVER"),
+                                      ("Gold", "GOLD")]):
+        ok = s[key] == s["PG_ROWS"]
+        c.metric(label, f"{int(s[key]):,}", "in sync" if ok else "waiting", delta_color="normal" if ok else "off")
+    st.caption(f"Checked at {pd.Timestamp.now(tz=BRT):%H:%M:%S} (BRT). Bronze in ~1 min; Silver/Gold refresh "
+               "every 15 min (Dynamic Tables).")
+    if s["BRONZE"] == s["SILVER"] == s["GOLD"] == s["PG_ROWS"]:
+        st.session_state.pop("afdc_in_flight", None)
         clear_data_caches()
         st.rerun(scope="app")
 
@@ -982,14 +1133,14 @@ with head_l:
 
 TAB_LABELS = [
     "Ask (AI)", "1. Lineage", "2. Monthly adoption", "3. BEV x PHEV by county", "4. Price & Range",
-    "5. Operations", "6. Data quality", "7. FinOps",
+    "5. Operations", "6. Data quality", "7. FinOps", "8. Charging stations (CDC)",
 ]
 try:
     # Chat and Lineage come first, but the app opens on Monthly adoption
-    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops = st.tabs(
+    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops, tab_cdc = st.tabs(
         TAB_LABELS, default="2. Monthly adoption")
 except TypeError:  # older Streamlit without st.tabs(default=)
-    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops = st.tabs(TAB_LABELS)
+    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops, tab_cdc = st.tabs(TAB_LABELS)
 
 # ---------- Tab 4 views (Price / Range selector) ----------
 def range_view() -> None:
@@ -1098,10 +1249,24 @@ with tab1:
 
 # Fixed classes: county totals are very skewed (King holds a large share), so a linear
 # scale would paint every other county the same light blue
-MAP_BINS = [100, 1_000, 10_000]
-MAP_CLASSES = ["1 - 100", "100 - 1k", "1k - 10k", "10k+"]
 MAP_BLUES = ["#c6dbef", "#6baed6", "#2171b5", "#08306b"]
-MAP_METRICS = {"Total": "VEHICLES", "BEV": "BEV", "PHEV": "PHEV"}
+MAP_GREENS = ["#c7e9c0", "#74c476", "#238b45", "#00441b"]
+MAP_ORANGES = ["#fdd0a2", "#fd8d3c", "#d94801", "#7f2704"]
+EV_BINS = ([100, 1_000, 10_000], ["1 - 100", "100 - 1k", "1k - 10k", "10k+"])
+# Selector option -> column, bins/classes, palette, legend title, label format, empty-county class.
+# EVs per charger: higher = more pressure on the network (EVs of the snapshot vs today's AFDC ports).
+MAP_METRICS = {
+    "Total": ("VEHICLES", *EV_BINS, MAP_BLUES, "Total EVs", "count", "No data"),
+    "BEV": ("BEV", *EV_BINS, MAP_BLUES, "BEV", "count", "No data"),
+    "PHEV": ("PHEV", *EV_BINS, MAP_BLUES, "PHEV", "count", "No data"),
+    "Chargers": ("TOTAL_PORTS", [50, 200, 1_000], ["1 - 50", "50 - 200", "200 - 1k", "1k+"],
+                 MAP_GREENS, "Charging ports", "count", "No chargers"),
+    "Fast chargers": ("DC_FAST_PORTS", [20, 100, 300], ["1 - 20", "20 - 100", "100 - 300", "300+"],
+                      MAP_GREENS, "DC fast ports", "count", "No chargers"),
+    "EVs per charger": ("EVS_PER_PORT", [1, 2, 3], ["< 1", "1 - 2", "2 - 3", "3+"],
+                        MAP_ORANGES, "EVs per charging port", "ratio", "No chargers"),
+}
+MAP_CHARGING_COLS = ["STATIONS", "TOTAL_PORTS", "DC_FAST_PORTS", "EVS_PER_PORT", "EVS_PER_DC_FAST_PORT"]
 
 
 def d3_winding(geom: dict) -> dict:
@@ -1121,47 +1286,68 @@ def d3_winding(geom: dict) -> dict:
 
 
 def county_map(terr: pd.DataFrame, shapes: pd.DataFrame, metric: str) -> alt.LayerChart:
-    stats = numeric(terr, ["BEV", "PHEV", "VEHICLES", "BEV_SHARE_PCT"]).set_index("COUNTY")
+    col, bins, classes, palette, title, fmt, empty = MAP_METRICS[metric]
+    cols = ["BEV", "PHEV", "VEHICLES", "BEV_SHARE_PCT"] + [c for c in MAP_CHARGING_COLS if c in terr.columns]
+    stats = numeric(terr[["COUNTY"] + cols], cols).set_index("COUNTY")
+
+    def card(row) -> dict:
+        # Same tooltip on the area and on the label: EVs + charging infrastructure (when available)
+        out = {"BEV": int(row["BEV"]), "PHEV": int(row["PHEV"]), "TOTAL": int(row["VEHICLES"]),
+               "BEV_PCT": float(row["BEV_SHARE_PCT"])}
+        for c in MAP_CHARGING_COLS:
+            if c in row.index and pd.notna(row[c]):
+                out[c] = float(row[c])
+        return out
+
     features = []
     for county, geojson in shapes[["COUNTY", "GEOJSON"]].itertuples(index=False):
-        props = {"COUNTY": county, "CLASS": "No data"}
+        props = {"COUNTY": county, "CLASS": empty}
         if county in stats.index:
             row = stats.loc[county]
-            n = row[MAP_METRICS[metric]]
-            props.update(BEV=int(row["BEV"]), PHEV=int(row["PHEV"]), TOTAL=int(row["VEHICLES"]),
-                         BEV_PCT=float(row["BEV_SHARE_PCT"]))
-            if n > 0:
-                props["CLASS"] = MAP_CLASSES[sum(n > b for b in MAP_BINS)]
+            props.update(card(row))
+            n = row[col] if col in row.index else None
+            if pd.notna(n) and n > 0:
+                props["CLASS"] = classes[sum(n > b for b in bins)]
         features.append({"type": "Feature", "geometry": d3_winding(json.loads(geojson)), "properties": props})
     data = alt.InlineData(values={"type": "FeatureCollection", "features": features},
                           format=alt.DataFormat(property="features", type="json"))
+    tips = [("COUNTY", "County", None), ("TOTAL", "EVs", ","), ("BEV", "BEV", ","), ("PHEV", "PHEV", ","),
+            ("BEV_PCT", "% BEV", ".1f")]
+    if "TOTAL_PORTS" in stats.columns:
+        tips += [("STATIONS", "Charging stations", ","), ("TOTAL_PORTS", "Charging ports", ","),
+                 ("DC_FAST_PORTS", "DC fast ports", ","), ("EVS_PER_PORT", "EVs per port", ".1f"),
+                 ("EVS_PER_DC_FAST_PORT", "EVs per DC fast port", ".1f")]
+
+    def tooltip(prefix: str) -> list:
+        return [alt.Tooltip(f"{prefix}{f}:{'N' if f == 'COUNTY' else 'Q'}", title=t, **({"format": x} if x else {}))
+                for f, t, x in tips]
+
     areas = alt.Chart(data).mark_geoshape(stroke="white", strokeWidth=0.8).encode(
-        color=alt.Color("properties.CLASS:N", title=f"{metric} EVs",
-                        scale=alt.Scale(domain=MAP_CLASSES + ["No data"], range=MAP_BLUES + ["#9e9e9e"]),
+        color=alt.Color("properties.CLASS:N", title=title,
+                        scale=alt.Scale(domain=classes + [empty], range=palette + ["#9e9e9e"]),
                         legend=alt.Legend(orient="right")),
-        tooltip=[alt.Tooltip("properties.COUNTY:N", title="County"),
-                 alt.Tooltip("properties.TOTAL:Q", title="Total", format=","),
-                 alt.Tooltip("properties.BEV:Q", title="BEV", format=","),
-                 alt.Tooltip("properties.PHEV:Q", title="PHEV", format=","),
-                 alt.Tooltip("properties.BEV_PCT:Q", title="% BEV", format=".1f")],
+        tooltip=tooltip("properties."),
     ).project(type="mercator")
     # Value of the selected metric at each county centroid, visible without hovering
     # Label = value of the selector; hovering the label shows the same full card as the area
     pts = numeric(shapes[["COUNTY", "LON", "LAT"]], ["LON", "LAT"]).merge(
-        stats[["BEV", "PHEV", "VEHICLES", "BEV_SHARE_PCT"]], left_on="COUNTY", right_index=True, how="inner")
-    pts = pts.assign(N=pts[MAP_METRICS[metric]])
-    pts = pts[pts["N"] > 0]
-    pts = pts.assign(
-        LABEL=pts["N"].map(lambda n: f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}"),
-        DARK=pts["N"] > MAP_BINS[1])
+        stats, left_on="COUNTY", right_index=True, how="inner")
+    pts = pts.rename(columns={"VEHICLES": "TOTAL", "BEV_SHARE_PCT": "BEV_PCT"})
+    src = {"VEHICLES": "TOTAL"}.get(col, col)
+    if src not in pts.columns:
+        pts = pts.iloc[0:0].assign(N=[])
+    else:
+        pts = pts.assign(N=pts[src])
+    pts = pts[pts["N"].fillna(0) > 0]
+    if fmt == "ratio":
+        label = pts["N"].map(lambda n: f"{n:.1f}")
+    else:
+        label = pts["N"].map(lambda n: f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}")
+    pts = pts.assign(LABEL=label, DARK=pts["N"] > bins[1])
     labels = alt.Chart(pts).mark_text(fontSize=11, fontWeight="bold").encode(
         longitude="LON:Q", latitude="LAT:Q", text="LABEL:N",
         color=alt.condition("datum.DARK", alt.value("white"), alt.value("#08306b")),
-        tooltip=[alt.Tooltip("COUNTY:N", title="County"),
-                 alt.Tooltip("VEHICLES:Q", title="Total", format=","),
-                 alt.Tooltip("BEV:Q", title="BEV", format=","),
-                 alt.Tooltip("PHEV:Q", title="PHEV", format=","),
-                 alt.Tooltip("BEV_SHARE_PCT:Q", title="% BEV", format=".1f")],
+        tooltip=tooltip(""),
     ).project(type="mercator")
     return (areas + labels).properties(height=460)
 
@@ -1169,12 +1355,17 @@ def county_map(terr: pd.DataFrame, shapes: pd.DataFrame, metric: str) -> alt.Lay
 # ---------- Tab 3: BEV x PHEV by county ----------
 with tab2:
     terr = for_snapshot(load_territory_all(), snap)
+    charging = for_snapshot(load_charging_county_all(), snap)
+    if not charging.empty:
+        terr = terr.merge(charging, on="COUNTY", how="left")
     shapes = load_county_shapes()
     if not shapes.empty:
-        st.subheader(f"EVs by County, Washington State - {snap:%Y-%m}")
-        metric = st.segmented_control("Show", list(MAP_METRICS), default="Total", key="map_metric") or "Total"
+        st.subheader(f"EVs and charging by County, Washington State - {snap:%Y-%m}")
+        options = list(MAP_METRICS) if not charging.empty else ["Total", "BEV", "PHEV"]
+        metric = st.segmented_control("Show", options, default="Total", key="map_metric") or "Total"
         st.altair_chart(county_map(terr, shapes, metric), width="stretch")
-        st.caption("Grey: no registered EVs in the snapshot. Source of the county outlines: "
+        st.caption("Grey: no registered EVs (or no chargers) in the county. Charging stations: AFDC today "
+                   "(Openflow CDC); EVs: selected snapshot. Source of the county outlines: "
                    "U.S. Census Block Group Metadata with Geometry (Snowflake Marketplace).")
     top = terr.head(15)
     st.subheader(f"Top 15 Washington counties - {snap:%Y-%m}")
@@ -1182,7 +1373,8 @@ with tab2:
         numeric(top.melt(id_vars="COUNTY", value_vars=["BEV", "PHEV"], var_name="TYPE", value_name="N"), ["N"]),
         x="COUNTY", y="N", color="TYPE", stack=True, horizontal=True, sort="-N",
     )
-    st.dataframe(terr.drop(columns="BEV_SHARE_PCT"), hide_index=True, width="stretch")
+    st.dataframe(terr.drop(columns=["BEV_SHARE_PCT", "EVS_PER_DC_FAST_PORT"], errors="ignore"),
+                 hide_index=True, width="stretch")
 
 # ---------- Tab 4: price & range (selector between the two views) ----------
 with tab_price:
@@ -1558,3 +1750,78 @@ with tab_finops:
 
     with st.expander("Cost since EV_DEMO creation (OPS.V_COST_SUMMARY)"):
         st.dataframe(load_cost(), hide_index=True, width="stretch")
+
+
+# ---------- Tab 8: charging stations CDC ----------
+with tab_cdc:
+    try:
+        cdc = load_cdc_state()
+    except Exception as exc:  # noqa: BLE001 - optional layer (steps 15-19)
+        cdc = None
+        st.info(f"Charging stations CDC is not deployed in this account ({exc}).", icon=":material/info:")
+    if cdc is not None:
+        st.subheader("Charging stations: AFDC API -> Snowflake Postgres -> Openflow CDC -> Bronze -> Silver -> Gold")
+        st.graphviz_chart(cdc_flow_dot(cdc), width="stretch")
+        st.caption("Green: stage healthy and in sync with the previous one. Soft deletes: removed stations stay in "
+                   "Bronze/Silver with _SNOWFLAKE_DELETED / is_active = FALSE; Gold keeps active stations only.")
+
+        runs = load_afdc_runs()
+        last = runs.iloc[0] if len(runs) else None
+        k = st.columns(5)
+        k[0].metric("Active stations (Gold)", f"{int(cdc['GOLD']):,}")
+        k[1].metric("Last AFDC load", f"{last['RUN_AT_BRT']:%d/%m %H:%M}" if last is not None else "-",
+                    last["STATUS"] if last is not None else None, delta_color="off")
+        lat = last["REPLICATION_S"] if last is not None else None
+        k[2].metric("CDC latency (Postgres -> Bronze)", f"{int(lat)} s" if pd.notna(lat) else "pending")
+        in_sync = cdc["PG_ROWS"] == cdc["BRONZE"] == cdc["SILVER"] == cdc["GOLD"]
+        k[3].metric("Postgres = Bronze = Silver = Gold", "OK" if in_sync else "syncing")
+        k[4].metric("Openflow window", "open" if cdc["IN_WINDOW"] else "closed",
+                    f"{cdc['W_START']}h-{cdc['W_END']}h BRT", delta_color="off")
+
+        with st.container(border=True):
+            st.markdown("**Live demo: change the source and watch the CDC**")
+            if st.session_state.get("afdc_in_flight"):
+                st.info("Change applied in Postgres: replicating...", icon=":material/hourglass_top:")
+                poll_cdc()
+            elif not cdc["IN_WINDOW"]:
+                st.warning("Outside the Openflow window: the runtime is suspended, changes would wait in the "
+                           "replication slot. Try between " f"{cdc['W_START']}h and {cdc['W_END']}h (BRT).",
+                           icon=":material/schedule:")
+            else:
+                b1, b2 = st.columns(2)
+                with b1.popover("Simulate a change at the source", icon=":material/sync_alt:"):
+                    st.write("Run an AFDC load with a fictitious date: a different random 97-99% sample, so a "
+                             "few percent of the stations are inserted and deleted in Postgres.")
+                    if st.button("Confirm simulation", type="primary", key="afdc_sim"):
+                        afdc_change("SIMULATE")
+                        st.session_state["afdc_in_flight"] = True
+                        st.rerun()
+                with b2.popover("Restore today's data", icon=":material/restart_alt:"):
+                    st.write("Run the AFDC load with today's date (back to the daily sample).")
+                    if st.button("Confirm restore", type="primary", key="afdc_restore"):
+                        afdc_change("RESTORE")
+                        st.session_state["afdc_in_flight"] = True
+                        st.rerun()
+            msg = st.session_state.pop("afdc_msg", None)
+            if msg:
+                st.caption(f"{msg[0].lower()} result: {msg[1]}")
+
+        st.subheader("Changes per AFDC load (source) and arrival in Bronze")
+        if len(runs):
+            chart = numeric(runs.melt(id_vars="RUN_AT_BRT", value_vars=["INSERTED", "UPDATED", "DELETED"],
+                                      var_name="CHANGE", value_name="ROWS"), ["ROWS"])
+            st.bar_chart(chart, x="RUN_AT_BRT", y="ROWS", color="CHANGE", stack=False)
+            st.dataframe(runs, hide_index=True, width="stretch")
+            st.caption("Each load writes afdc.load_log in Postgres; REPLICATION_S = seconds until that row arrived "
+                       "in BRONZE_AFDC (Openflow). Updates count only attribute changes (NREL updated_at is not "
+                       "hashed). Loads with a far-future LOAD_DATE are demo simulations.")
+
+        st.subheader("Latest changes applied (Silver, last 2 days)")
+        changes = load_station_changes()
+        if changes.empty:
+            st.caption("No inserts or deletes in the last 2 days.")
+        else:
+            st.dataframe(changes, hide_index=True, width="stretch")
+
+        st.subheader("Data quality of the stations")
+        st.dataframe(load_station_quarantine(), hide_index=True, width="stretch")
