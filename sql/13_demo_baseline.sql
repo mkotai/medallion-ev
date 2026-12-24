@@ -216,6 +216,33 @@ BEGIN
     END;
   END IF;
 
+  -- Charging stations Gold (sql/18, dbt tag:charging): both DTs ACTIVE + INCREMENTAL,
+  -- dimension = active Silver = SUM(fact stations); NEAREST = county by closest outline.
+  SELECT MAX(IFF(key = 'openflow_enabled', value, NULL)) INTO :txt FROM EV_DEMO.OPS.DEPLOY_CONFIG;
+  IF (COALESCE(txt, 'false') <> 'true') THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_GOLD', 's', 'WARN', 'd', 'Disabled (openflow_enabled = false)'));
+  ELSEIF ((SELECT COUNT(*) FROM EV_DEMO.GOLD.DIM_COUNTY_SHAPE) = 0) THEN
+    res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_GOLD', 's', 'WARN', 'd', 'Skipped: GOLD.DIM_COUNTY_SHAPE is empty (census listing missing, step 03c)'));
+  ELSE
+    BEGIN
+      SHOW DYNAMIC TABLES LIKE '%CHARGING%' IN SCHEMA EV_DEMO.GOLD;
+      LET dts NUMBER := (SELECT COUNT_IF("scheduling_state" = 'ACTIVE' AND "refresh_mode" = 'INCREMENTAL')
+                           FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())));
+      LET sv NUMBER := (SELECT COUNT_IF(is_active) FROM EV_DEMO.SILVER.EV_CHARGING_STATION);
+      LET dm NUMBER := (SELECT COUNT(*) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION);
+      LET nr NUMBER := (SELECT COUNT_IF(county_match = 'NEAREST') FROM EV_DEMO.GOLD.DIM_CHARGING_STATION);
+      LET fs NUMBER := (SELECT SUM(stations) FROM EV_DEMO.GOLD.FACT_CHARGING_COUNTY);
+      LET ok BOOLEAN := (dts = 2 AND dm = sv AND fs = sv);
+      res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_GOLD', 's', IFF(ok, 'PASS', 'FAIL'),
+               'd', dts || '/2 DTs active+incremental; silver active ' || sv || ' = dim ' || dm || ' = fact ' || fs
+                    || ' (' || nr || ' county by nearest outline)'
+                    || IFF(ok, '', ' -> re-run deploy.sql USING (only_step => ''18'')')));
+    EXCEPTION
+      WHEN OTHER THEN
+        res := ARRAY_APPEND(res, OBJECT_CONSTRUCT('c', 'CHARGING_GOLD', 's', 'FAIL', 'd', 'Step 18 objects missing: ' || SQLERRM));
+    END;
+  END IF;
+
   -- Sharing (listings are visible to ACCOUNTADMIN only)
   SELECT MAX(value) INTO :consumer FROM EV_DEMO.OPS.DEPLOY_CONFIG WHERE key = 'listing_consumer';
   IF (COALESCE(consumer, '') = '') THEN

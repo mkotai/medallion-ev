@@ -61,4 +61,7 @@ BEGIN
   END IF;
 END;
 
+-- CREATE OR REPLACE drops change tracking; the charging Gold DT (sql/18) reads this table.
+ALTER TABLE EV_DEMO.GOLD.DIM_COUNTY_SHAPE SET CHANGE_TRACKING = TRUE;
+
 SELECT COUNT(*) AS county_shapes FROM EV_DEMO.GOLD.DIM_COUNTY_SHAPE;

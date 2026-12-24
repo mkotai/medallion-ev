@@ -54,9 +54,9 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.rule_code, s.severity, s.layer, s.dq_dime
 
 -- -----------------------------------------------------------------------------
 -- 3. SILVER.EV_CHARGING_STATION (Iceberg on GCS, like the other Silver tables)
---    TARGET_LAG = 15 minutes: no downstream consumer yet (DOWNSTREAM would never refresh);
---    switch to DOWNSTREAM when the Gold reads it. A refresh with no Bronze change is NO_DATA
---    (no warehouse). location_wkt follows EV_VEHICLE (Iceberg has no GEOGRAPHY type).
+--    TARGET_LAG = DOWNSTREAM: refreshed when the Gold (sql/18, DIM_CHARGING_STATION, 15 minutes)
+--    needs it. A refresh with no Bronze change is NO_DATA (no warehouse). location_wkt follows
+--    EV_VEHICLE (Iceberg has no GEOGRAPHY type).
 -- -----------------------------------------------------------------------------
 CREATE OR ALTER DYNAMIC ICEBERG TABLE EV_DEMO.SILVER.EV_CHARGING_STATION (
   station_id       NUMBER(19, 0) COMMENT 'AFDC station id (business key; PK in Postgres)',
@@ -83,7 +83,7 @@ CREATE OR ALTER DYNAMIC ICEBERG TABLE EV_DEMO.SILVER.EV_CHARGING_STATION (
   removed_at       TIMESTAMP_NTZ(6) COMMENT 'When the CDC delete was applied (NULL while active)',
   row_hash         STRING        COMMENT 'Source attribute hash (sql/15, without updated_at)'
 )
-  TARGET_LAG = '15 minutes'
+  TARGET_LAG = DOWNSTREAM
   WAREHOUSE = {{ warehouse }}
   EXTERNAL_VOLUME = 'EV_GCS_ICEBERG_VOL'
   CATALOG = 'SNOWFLAKE'

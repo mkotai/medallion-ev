@@ -1,0 +1,36 @@
+version: 2
+
+models:
+  - name: dim_charging_station
+    description: >
+      Charging station dimension (AFDC via Openflow CDC), one row per active station.
+      county by geometry: CONTAINS = inside the county outline, NEAREST = closest outline.
+    columns:
+      - name: station_key
+        tests: [unique, not_null]
+      - name: county
+        tests:
+          - not_null
+          - relationships:
+              to: source('gold_static', 'DIM_COUNTY_SHAPE')
+              field: county
+      - name: county_match
+        tests:
+          - accepted_values: { values: [CONTAINS, NEAREST] }
+      - name: charger_class
+        tests:
+          - accepted_values: { values: [DC_FAST, LEVEL2, LEVEL1, NONE] }
+
+  - name: fact_charging_county
+    description: Charging infrastructure per county (current AFDC stations). Grain county.
+    columns:
+      - name: county
+        tests: [unique, not_null]
+
+  - name: v_charging_county_snapshot
+    description: >
+      EVs per snapshot x county against today's charging infrastructure (2023 registrations vs
+      2026 stations, a known demo simplification). All 39 WA counties.
+    tests:
+      - unique_combination:
+          columns: [snapshot_date, county]

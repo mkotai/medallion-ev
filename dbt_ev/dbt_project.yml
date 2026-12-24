@@ -18,3 +18,10 @@ models:
       +on_configuration_change: apply
       views:
         +materialized: view
+      # AFDC charging stations (Openflow CDC, sql/15-17). Off in the main build (sql/03b runs before
+      # the stations exist); sql/18 builds them with --select tag:charging --vars '{charging_gold: true}'.
+      # target_lag 15 minutes: no Task DAG refreshes them (the Silver above is DOWNSTREAM).
+      charging:
+        +enabled: "{{ var('charging_gold', false) }}"
+        +tags: [charging]
+        +target_lag: 15 minutes

@@ -32,6 +32,8 @@
 --     takes ~20 min (deployment + runtime provisioning). Otherwise set openflow_enabled = 'false'.
 --   * Charging stations Silver (step 17): grants SELECT and CHANGE_TRACKING on the Openflow-owned
 --     BRONZE_AFDC.EV_CHARGING_STATION; re-run it if the connector recreates that table.
+--   * Charging stations Gold (step 18): dbt models tag:charging, built only when the county
+--     shapes of step 03c exist (census listing); otherwise skipped (readiness WARN).
 -- =============================================================================
 
 {# ---------------------------------------------------------------------------
@@ -116,7 +118,7 @@
 {% set steps = [
   '00_setup', '01_external_volume_gcs', '02_bronze', '03_silver', '03b_gold_dbt', '03c_county_shapes',
   '04_orchestration', '05_dq_monitoring', '06_alerts', '07_cost_views', '08_share',
-  '09_demo_controls', '10_semantic', '11_agent', '12_streamlit_app', '14_finops_guardrails', '15_charging_postgres', '16_openflow_cdc', '17_charging_silver', '13_demo_baseline'
+  '09_demo_controls', '10_semantic', '11_agent', '12_streamlit_app', '14_finops_guardrails', '15_charging_postgres', '16_openflow_cdc', '17_charging_silver', '18_charging_gold', '13_demo_baseline'
 ] %}
 {% set start = start_step | default('00') %}
 {% set only = only_step | default('') %}

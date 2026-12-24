@@ -10,3 +10,15 @@ sources:
         description: One row per (dol_vehicle_id, snapshot_date).
       - name: EV_VEHICLE_UTILITY
         description: Vehicle x utility bridge with allocation_weight.
+      - name: EV_CHARGING_STATION
+        description: >
+          AFDC charging stations from Openflow CDC (sql/17_charging_silver.sql), one row per station;
+          removed stations kept with is_active = FALSE.
+
+  - name: gold_static
+    database: EV_DEMO
+    schema: GOLD
+    description: Gold tables built outside dbt.
+    tables:
+      - name: DIM_COUNTY_SHAPE
+        description: WA county outlines (GeoJSON) from the census Marketplace listing (sql/03c_county_shapes.sql).
