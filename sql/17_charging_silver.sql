@@ -99,7 +99,8 @@ WITH typed AS (
     NULLIF(TRIM(ev_network), '')                     AS ev_network,
     UPPER(NULLIF(TRIM(status_code), ''))             AS status_code,
     NULLIF(TRIM(street_address), '')                 AS street_address,
-    NULLIF(TRIM(city), '')                           AS city,
+    -- all-uppercase names only (SEATTLE -> Seattle); INITCAP on all would break SeaTac, DuPont, AFB
+    IFF(TRIM(city) = UPPER(TRIM(city)), INITCAP(NULLIF(TRIM(city), '')), NULLIF(TRIM(city), '')) AS city,
     NULLIF(TRIM(zip), '')                            AS zip,
     UPPER(NULLIF(TRIM(state), ''))                   AS state,
     latitude,

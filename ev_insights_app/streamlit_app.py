@@ -249,6 +249,7 @@ LINEAGE_LAYERS = {  # schema or node -> (cluster order, cluster label)
     "RAW": (1, "1. Landing"), "INGEST": (2, "2. Ingestion"), "BRONZE": (3, "3. Bronze"),
     "SILVER": (4, "4. Silver (Iceberg on GCS)"), "GOLD": (5, "5. Gold (dbt)"),
     "SEMANTIC": (6, "6. Semantic + AI"), "CONSUME": (7, "7. Consumption"), "EXTERNAL": (8, "External"),
+    "SOURCE": (1, "1. Source (AFDC API -> Snowflake Postgres)"), "OPENFLOW": (2, "2. Openflow CDC"),
 }
 # Edges Snowflake lineage does not capture: (source, target, source kind, target kind)
 DECLARED_EDGES = [
@@ -263,6 +264,7 @@ DECLARED_EDGES = [
     ("GOLD.FACT_AGG_MODEL_CITY", "SEMANTIC.EV_INSIGHTS_APP", "DYNAMIC_TABLE", "STREAMLIT"),
     ("GOLD.DIM_COUNTY_SHAPE", "SEMANTIC.EV_INSIGHTS_APP", "TABLE", "STREAMLIT"),
     ("SEMANTIC.EV_ASSISTANT", "SEMANTIC.EV_INSIGHTS_APP", "CORTEX_AGENT", "STREAMLIT"),
+    ("SEMANTIC.EV_REGISTRATIONS_SV", "SEMANTIC.EV_ASSISTANT", "SEMANTIC_VIEW", "CORTEX_AGENT"),
 ] + [
     (obj, "Shares: EV_DEMO_GOLD_SHARE, _V2", kind, "SHARE")
     for obj, kind in [("GOLD.DIM_GEOGRAPHY", "DYNAMIC_TABLE"), ("GOLD.DIM_MODEL", "DYNAMIC_TABLE"),
@@ -278,13 +280,65 @@ NODE_LAYER = {  # nodes whose layer is not their schema
     "Marketplace: U.S. Census Block Groups": "EXTERNAL", "SEMANTIC.EV_INSIGHTS_APP": "CONSUME",
     "SHARE_VIEWS": "CONSUME", "Shares: EV_DEMO_GOLD_SHARE, _V2": "CONSUME",
     "Listing: EV_DEMO_GOLD_LISTING": "CONSUME", "Listing: EV_DEMO_GOLD_LISTING_V2": "CONSUME",
+    # Charging stations (Openflow CDC) graph
+    "BRONZE_AFDC": "BRONZE", "NREL AFDC API": "SOURCE", "OPS.T_LOAD_AFDC_PG": "SOURCE",
+    "BRONZE.SP_LOAD_AFDC_TO_PG": "SOURCE", "Postgres EV_PG: afdc.ev_charging_station": "SOURCE",
+    "Openflow: EV_AFDC_CDC": "OPENFLOW", "OPS.T_OPENFLOW_WINDOW_ON": "OPENFLOW",
+    "OPS.T_OPENFLOW_WINDOW_OFF": "OPENFLOW",
 }
 KIND_COLOR = {
     "TABLE": "#deebf7", "DYNAMIC_TABLE": "#c6dbef", "ICEBERG": "#9ecae1", "VIEW": "#e5f5e0",
     "SEMANTIC_VIEW": "#fdd0a2", "CORTEX_AGENT": "#fdae6b", "STREAMLIT": "#fcbba1", "SHARE": "#dadaeb",
     "LISTING": "#bcbddc", "STAGE": "#f0f0f0", "STREAM": "#f0f0f0", "TASK": "#f0f0f0", "PROCEDURE": "#f0f0f0",
-    "EXTERNAL_VOLUME": "#ffffff", "MARKETPLACE": "#ffffff",
+    "EXTERNAL_VOLUME": "#ffffff", "MARKETPLACE": "#ffffff", "API": "#ffffff", "POSTGRES": "#e7d4e8",
+    "OPENFLOW_CONNECTOR": "#c2a5cf",
 }
+# Charging stations (Openflow CDC): source side is outside Snowflake lineage, so it is declared
+CDC_DECLARED_EDGES = [
+    ("NREL AFDC API", "BRONZE.SP_LOAD_AFDC_TO_PG", "API", "PROCEDURE"),
+    ("OPS.T_LOAD_AFDC_PG", "BRONZE.SP_LOAD_AFDC_TO_PG", "TASK", "PROCEDURE"),
+    ("BRONZE.SP_LOAD_AFDC_TO_PG", "Postgres EV_PG: afdc.ev_charging_station", "PROCEDURE", "POSTGRES"),
+    ("Postgres EV_PG: afdc.ev_charging_station", "Openflow: EV_AFDC_CDC", "POSTGRES", "OPENFLOW_CONNECTOR"),
+    ("OPS.T_OPENFLOW_WINDOW_ON", "Openflow: EV_AFDC_CDC", "TASK", "OPENFLOW_CONNECTOR"),
+    ("OPS.T_OPENFLOW_WINDOW_OFF", "Openflow: EV_AFDC_CDC", "TASK", "OPENFLOW_CONNECTOR"),
+    ("Openflow: EV_AFDC_CDC", "BRONZE_AFDC.EV_CHARGING_STATION", "OPENFLOW_CONNECTOR", "TABLE"),
+    ("SEMANTIC.EV_REGISTRATIONS_SV", "SEMANTIC.EV_ASSISTANT", "SEMANTIC_VIEW", "CORTEX_AGENT"),
+    ("SEMANTIC.EV_ASSISTANT", "SEMANTIC.EV_INSIGHTS_APP", "CORTEX_AGENT", "STREAMLIT"),
+    ("GOLD.V_CHARGING_COUNTY_SNAPSHOT", "SEMANTIC.EV_INSIGHTS_APP", "VIEW", "STREAMLIT"),
+    ("SILVER.EV_CHARGING_STATION", "SEMANTIC.EV_INSIGHTS_APP", "DYNAMIC_TABLE", "STREAMLIT"),
+    ("SILVER.EV_STATION_QUARANTINE", "SEMANTIC.EV_INSIGHTS_APP", "DYNAMIC_TABLE", "STREAMLIT"),
+]
+CDC_CLUSTER_ORDER = ["SOURCE", "OPENFLOW", "BRONZE", "SILVER", "GOLD", "SEMANTIC", "CONSUME"]
+# Tab 8 expander; same list as README "Charging stations: trade-offs"
+CDC_TRADE_OFFS = [
+    ("Openflow log-based CDC (Postgres WAL -> Bronze)",
+     "Inserts, updates and deletes land in Bronze in seconds, without polling or full reloads",
+     "Openflow control pool runs 24h; runtime only in the 08-20h window"),
+    ("Snowflake Postgres as the source, not API -> Bronze",
+     "Simulates a real OLTP system of record; shows Postgres + Openflow in the same account",
+     "One more service (EV_PG) to run and pay for"),
+    ("Soft deletes (_SNOWFLAKE_DELETED)",
+     "Removed stations keep their history in Bronze and Silver (is_active = FALSE)",
+     "Gold must filter active rows; tables only grow"),
+    ("row_hash without NREL updated_at",
+     "NREL bumps updated_at on unchanged rows; hashing it created ~2,800 false updates per load",
+     "A change only in updated_at is not replicated"),
+    ("Daily 97-99% random sample, seeded by date",
+     "Produces real inserts/deletes every day for the demo; same date = same sample",
+     "Demo-only behavior; a production load would take the full set"),
+    ("Silver DQ quarantine as UNION ALL per rule",
+     "LATERAL FLATTEN over the CDC table failed incremental refresh (internal error 300010)",
+     "One branch per rule in the DT definition"),
+    ("County by geometry (CONTAINS, else NEAREST)",
+     "Consistent with the EV map shapes; does not depend on the API's free-text county",
+     "8 stations outside every polygon get the nearest county"),
+    ("2023 EV snapshots x 2026 stations",
+     "Accepted simplification for the demo: no period alignment",
+     "EVs per charger mixes two dates"),
+    ("Silver as Iceberg on GCS, Gold native",
+     "Same open-format decision as the EV pipeline: external engines read Silver",
+     "Cross-cloud writes (DATA_LAKE transfer); no Fail-safe on Iceberg"),
+]
 
 
 @st.cache_data(ttl="1h")
@@ -309,12 +363,32 @@ def load_lineage_edges() -> pd.DataFrame:
 
 
 @st.cache_data(ttl="1h")
+def load_cdc_lineage_edges() -> pd.DataFrame:
+    # Downstream from the Openflow-owned Bronze table + county shapes into the station dimension
+    return conn.query(
+        """
+        WITH e AS (
+          SELECT * FROM TABLE(SNOWFLAKE.CORE.GET_LINEAGE('EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION', 'TABLE', 'DOWNSTREAM', 5))
+          UNION ALL
+          SELECT * FROM TABLE(SNOWFLAKE.CORE.GET_LINEAGE('EV_DEMO.GOLD.DIM_CHARGING_STATION', 'TABLE', 'UPSTREAM', 1))
+        )
+        SELECT DISTINCT
+               source_object_schema || '.' || source_object_name AS src, source_object_domain AS src_kind,
+               target_object_schema || '.' || target_object_name AS tgt, target_object_domain AS tgt_kind
+        FROM e
+        WHERE source_object_database = 'EV_DEMO' AND target_object_database = 'EV_DEMO'
+          AND source_object_schema <> 'OPS' AND target_object_schema <> 'OPS'
+          AND src <> tgt
+        """, ttl=0)
+
+
+@st.cache_data(ttl="1h")
 def load_lineage_objects() -> pd.DataFrame:
     return conn.query(
         """
         SELECT table_schema || '.' || table_name AS obj, is_iceberg, row_count, last_altered, table_owner, comment
         FROM EV_DEMO.INFORMATION_SCHEMA.TABLES
-        WHERE table_schema IN ('BRONZE', 'SILVER', 'GOLD', 'SHARE_VIEWS')
+        WHERE table_schema IN ('BRONZE', 'BRONZE_AFDC', 'SILVER', 'GOLD', 'SHARE_VIEWS')
         """, ttl=0)
 
 
@@ -329,7 +403,7 @@ def lineage_layer(node: str) -> str:
     return NODE_LAYER.get(node) or NODE_LAYER.get(node.split(".")[0]) or node.split(".")[0]
 
 
-def lineage_graph(native: pd.DataFrame, objects: pd.DataFrame) -> tuple:
+def lineage_graph(native: pd.DataFrame, objects: pd.DataFrame, declared: list = DECLARED_EDGES) -> tuple:
     # Edge list (source, target, declared?) and node kinds; Iceberg tables get their own color
     iceberg = set(objects.loc[objects["IS_ICEBERG"] == "YES", "OBJ"])
     kinds, edges = {}, []
@@ -337,7 +411,7 @@ def lineage_graph(native: pd.DataFrame, objects: pd.DataFrame) -> tuple:
         kinds[r.SRC], kinds[r.TGT] = r.SRC_KIND, r.TGT_KIND
         edges.append((r.SRC, r.TGT, False))
     native_pairs = {(a, b) for a, b, _ in edges}
-    for a, b, ka, kb in DECLARED_EDGES:
+    for a, b, ka, kb in declared:
         kinds.setdefault(a, ka)
         kinds.setdefault(b, kb)
         if (a, b) not in native_pairs:
@@ -378,7 +452,9 @@ COLUMN_ANCHORS = {  # rank=same groups (listed top to bottom)
 }
 
 
-def lineage_dot(edges: list, kinds: dict, focus: str | None, cluster_order: list | None = None) -> str:
+def lineage_dot(edges: list, kinds: dict, focus: str | None, cluster_order: list | None = None,
+                tuned: bool = True) -> str:
+    # tuned=False: plain left-to-right flow (CDC graph); the hand-tuned 16:9 layout is for the EV graph
     related = lineage_related(edges, focus) if focus else set(kinds)
     clusters = {}
     for n in kinds:
@@ -394,7 +470,8 @@ def lineage_dot(edges: list, kinds: dict, focus: str | None, cluster_order: list
                      'color="#999999"; fontname=Helvetica; fontsize=11; margin=6;')
         for n in sorted(clusters[layer]):
             kind = kinds[n]
-            short = n.split(".", 1)[1] if "." in n and not n.startswith(("Shares:", "Listing:", "Marketplace:")) else n
+            labelled = ("Shares:", "Listing:", "Marketplace:", "Postgres ", "Openflow:", "NREL ")
+            short = n.split(".", 1)[1] if "." in n and not n.startswith(labelled) else n
             on = n in related
             fill = KIND_COLOR.get(kind, "#eeeeee") if on else "#f7f7f7"
             font = "#222222" if on else "#bbbbbb"
@@ -409,8 +486,12 @@ def lineage_dot(edges: list, kinds: dict, focus: str | None, cluster_order: list
         la, lb = lineage_layer(a), lineage_layer(b)
         # Edges that must not create columns: External sources, ingestion into Bronze (same column),
         # Gold into Semantic + AI / Consumption (stacked under Gold)
-        free = la == "EXTERNAL" or (la == "INGEST" and lb == "BRONZE") or (la == "GOLD" and lb in ("SEMANTIC", "CONSUME"))
+        free = tuned and (la == "EXTERNAL" or (la == "INGEST" and lb == "BRONZE")
+                          or (la == "GOLD" and lb in ("SEMANTIC", "CONSUME")))
         lines.append(f'"{a}" -> "{b}" [style={style}, color="{color}"{", constraint=false" if free else ""}];')
+    if not tuned:
+        lines.append("}")
+        return "\n".join(lines)
     for group in COLUMN_ANCHORS.values():
         nodes = [n for n in group if n in kinds]
         if len(nodes) > 1:
@@ -434,8 +515,9 @@ def lineage_dot(edges: list, kinds: dict, focus: str | None, cluster_order: list
     return "\n".join(lines)
 
 
-def render_lineage(edges: list, kinds: dict, focus: str | None) -> None:
-    st.graphviz_chart(lineage_dot(edges, kinds, focus), width="stretch")
+def render_lineage(edges: list, kinds: dict, focus: str | None, cdc: bool = False) -> None:
+    dot = lineage_dot(edges, kinds, focus, CDC_CLUSTER_ORDER, tuned=False) if cdc else lineage_dot(edges, kinds, focus)
+    st.graphviz_chart(dot, width="stretch")
 
 
 # ---------- FinOps tab (7): OPS cost views (ACCOUNT_USAGE, up to a few hours of latency) ----------
@@ -1386,10 +1468,19 @@ with tab_price:
 
 # ---------- Tab 1: lineage (where does each object come from, what does it feed?) ----------
 with tab_lineage:
+    lin_pipeline = st.segmented_control(
+        "Pipeline", ["EV registrations (batch)", "Charging stations (Openflow CDC)"],
+        default="EV registrations (batch)", key="lineage_pipeline",
+    ) or "EV registrations (batch)"
+    lin_cdc = lin_pipeline.startswith("Charging")
     with st.spinner("Reading lineage..."):
-        lin_native = load_lineage_edges()
         lin_objects = load_lineage_objects()
-    lin_edges, lin_kinds = lineage_graph(lin_native, lin_objects)
+        try:
+            lin_native = load_cdc_lineage_edges() if lin_cdc else load_lineage_edges()
+        except Exception as exc:  # noqa: BLE001 - CDC layer is optional (steps 15-19)
+            st.info(f"Charging stations CDC is not deployed in this account ({exc}).", icon=":material/info:")
+            lin_cdc, lin_native = False, load_lineage_edges()
+    lin_edges, lin_kinds = lineage_graph(lin_native, lin_objects, CDC_DECLARED_EDGES if lin_cdc else DECLARED_EDGES)
     n_declared = sum(1 for e in lin_edges if e[2])
 
     l1, l2, l3, l4 = st.columns(4)
@@ -1398,17 +1489,25 @@ with tab_lineage:
     l3.metric("Declared edges", n_declared)
     l4.metric("Layers", len({lineage_layer(n) for n in lin_kinds}))
 
-    st.subheader("End-to-end lineage of the business pipeline")
+    st.subheader("End-to-end lineage: " + ("charging stations (Openflow CDC)" if lin_cdc else "business pipeline"))
     focus = st.selectbox(
         "Focus on an object (highlights everything upstream and downstream)",
-        ["(none)", *sorted(lin_kinds)], key="lineage_focus",
+        ["(none)", *sorted(lin_kinds)], key="lineage_focus_cdc" if lin_cdc else "lineage_focus",
     )
-    render_lineage(lin_edges, lin_kinds, None if focus == "(none)" else focus)
-    st.caption(
-        "Solid edges: Snowflake lineage (SNOWFLAKE.CORE.GET_LINEAGE). Dashed edges: declared by the project, "
-        "where Snowflake does not record lineage (landing file to Bronze through the stream, task and Snowpark "
-        "procedure; Iceberg volume; Marketplace data; app; shares and listings). OPS objects are not shown."
-    )
+    render_lineage(lin_edges, lin_kinds, None if focus == "(none)" else focus, cdc=lin_cdc)
+    if lin_cdc:
+        st.caption(
+            "Solid edges: Snowflake lineage (SNOWFLAKE.CORE.GET_LINEAGE), from the Openflow-owned Bronze table to "
+            "Silver, Gold (dbt) and the Semantic View. Dashed edges: declared by the project, outside Snowflake "
+            "lineage (NREL AFDC API, daily load task and procedure into Snowflake Postgres, Openflow CDC connector "
+            "and its 08-20h window tasks, agent and app). Live state and trade-offs: tab 8."
+        )
+    else:
+        st.caption(
+            "Solid edges: Snowflake lineage (SNOWFLAKE.CORE.GET_LINEAGE). Dashed edges: declared by the project, "
+            "where Snowflake does not record lineage (landing file to Bronze through the stream, task and Snowpark "
+            "procedure; Iceberg volume; Marketplace data; app; shares and listings). OPS objects are not shown."
+        )
 
     st.subheader("Objects")
     base = load_snowsight_base()
@@ -1764,6 +1863,9 @@ with tab_cdc:
         st.graphviz_chart(cdc_flow_dot(cdc), width="stretch")
         st.caption("Green: stage healthy and in sync with the previous one. Soft deletes: removed stations stay in "
                    "Bronze/Silver with _SNOWFLAKE_DELETED / is_active = FALSE; Gold keeps active stations only.")
+        with st.expander("Design trade-offs (charging stations CDC)", icon=":material/balance:"):
+            st.dataframe(pd.DataFrame(CDC_TRADE_OFFS, columns=["DECISION", "WHY", "COST / LIMIT"]),
+                         hide_index=True, width="stretch")
 
         runs = load_afdc_runs()
         last = runs.iloc[0] if len(runs) else None
@@ -1810,7 +1912,19 @@ with tab_cdc:
         if len(runs):
             chart = numeric(runs.melt(id_vars="RUN_AT_BRT", value_vars=["INSERTED", "UPDATED", "DELETED"],
                                       var_name="CHANGE", value_name="ROWS"), ["ROWS"])
-            st.bar_chart(chart, x="RUN_AT_BRT", y="ROWS", color="CHANGE", stack=False)
+            # x = load time; axis labels as weekday + day of month, e.g. "Thu 24"
+            st.altair_chart(
+                alt.Chart(chart).mark_bar().encode(
+                    x=alt.X("RUN_AT_BRT:T", title="AFDC load (BRT)",
+                            axis=alt.Axis(format="%a %d", labelAngle=0, tickCount="day")),
+                    xOffset="CHANGE:N",
+                    y=alt.Y("ROWS:Q", title="Rows"),
+                    color=alt.Color("CHANGE:N", title="Change"),
+                    tooltip=[alt.Tooltip("RUN_AT_BRT:T", title="Load", format="%a %d %H:%M"),
+                             "CHANGE:N", alt.Tooltip("ROWS:Q", format=",")],
+                ),
+                width="stretch",
+            )
             st.dataframe(runs, hide_index=True, width="stretch")
             st.caption("Each load writes afdc.load_log in Postgres; REPLICATION_S = seconds until that row arrived "
                        "in BRONZE_AFDC (Openflow). Updates count only attribute changes (NREL updated_at is not "

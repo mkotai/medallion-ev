@@ -96,13 +96,47 @@ SELECT vehicle_key, snapshot_date, model_key, cafv_code, electric_range_known_mi
 FROM EV_DEMO.SHARE_VIEWS.V_EV_REGISTRATION
 LIMIT 5;
 
--- Listings (ACCOUNTADMIN): V1 published to the consumer, V2 kept as DRAFT
+-- Listings (ACCOUNTADMIN): V2 (title "... V3") PUBLISHED to LKFNLZD.AR06770, V1 kept as DRAFT.
+-- Both shares hold the same objects: 5 Gold Dynamic Tables + 2 secure views of SHARE_VIEWS.
 USE ROLE ACCOUNTADMIN;
 SHOW LISTINGS LIKE 'EV_DEMO_GOLD_LISTING%';
--- Live: publish V2. Only if you plan to; unpublish it after the panel.
--- ALTER LISTING EV_DEMO_GOLD_LISTING_V2 PUBLISH;
+SHOW GRANTS TO SHARE EV_DEMO_GOLD_SHARE_V2;
 USE ROLE EV_ENGINEER;
 USE SECONDARY ROLES NONE;
+
+-- -----------------------------------------------------------------------------
+-- [5b] OPENFLOW CDC — charging stations: Postgres -> Openflow -> Bronze -> Silver -> Gold
+--      (live changes: app tab 8, "Simulate a change at the source" / "Restore")
+-- -----------------------------------------------------------------------------
+-- Connector, runtime and Postgres state (window 08-20h America/Sao_Paulo)
+CALL EV_DEMO.OPS.SP_OPENFLOW_STATUS();
+
+-- Last daily loads into Postgres (source of the CDC)
+SELECT *
+FROM EV_DEMO.OPS.AFDC_LOAD_RUNS
+ORDER BY 1 DESC
+LIMIT 5;
+
+-- Same active stations in every layer (soft deletes kept in Bronze and Silver)
+SELECT
+  (SELECT COUNT_IF(NOT _SNOWFLAKE_DELETED) FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION) AS bronze_active,
+  (SELECT COUNT_IF(_SNOWFLAKE_DELETED)     FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION) AS bronze_soft_deleted,
+  (SELECT COUNT_IF(is_active)              FROM EV_DEMO.SILVER.EV_CHARGING_STATION)    AS silver_active,
+  (SELECT COUNT(*)                         FROM EV_DEMO.GOLD.DIM_CHARGING_STATION)     AS gold_dim;
+
+-- Incremental refreshes of the charging Silver and Gold (no FULL)
+SELECT name, refresh_action, refresh_start_time, state
+FROM TABLE(EV_DEMO.INFORMATION_SCHEMA.DYNAMIC_TABLE_REFRESH_HISTORY(RESULT_LIMIT => 1000))
+WHERE name IN ('EV_CHARGING_STATION', 'EV_STATION_QUARANTINE', 'DIM_CHARGING_STATION', 'FACT_CHARGING_COUNTY')
+ORDER BY refresh_start_time DESC
+LIMIT 10;
+
+-- EVs per charging port by county (2023 EV snapshots x today's stations)
+SELECT county, vehicles, total_ports, dc_fast_ports, evs_per_port
+FROM EV_DEMO.GOLD.V_CHARGING_COUNTY_SNAPSHOT
+WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM EV_DEMO.GOLD.V_CHARGING_COUNTY_SNAPSHOT)
+ORDER BY vehicles DESC
+LIMIT 10;
 
 -- -----------------------------------------------------------------------------
 -- [6] COST — close in one line

@@ -14,7 +14,7 @@ Marque cada item ao concluir. Referência: README (How to run) e o topo do `depl
 - [ ] **2. Configuração no topo do `deploy.sql`**
   - [ ] `admin_user`: usuário da conta nova.
   - [ ] `alert_email` e `ai_budget_email`: e-mails verificados por um usuário da conta nova (user menu » Settings » Email).
-  - [ ] `listing_consumer`: conta consumidora; se ficar em outra região, definir `enable_auto_fulfillment = 'Y'` (requer ORGADMIN).
+  - [ ] `listing_consumer`: conta consumidora. `enable_auto_fulfillment` já vem `'Y'` (habilita o auto-fulfillment cross-region; requer ORGADMIN); use `'N'` se o consumidor estiver na mesma região.
   - [ ] `credit_quota` e `warehouse`.
   - [ ] `gcs_base_url`: manter `gcs://ev-demo-iceberg/ev_demo/` (decisão: mesmo destino).
 
@@ -25,6 +25,7 @@ Marque cada item ao concluir. Referência: README (How to run) e o topo do `depl
 
 - [ ] **4. Mapa por county (passo 03c, opcional)**
   - [ ] Fazer o Get da listing gratuita GZTYZ7P39MY ("U.S. Census Block Group Metadata with Geometry") com o nome de database `U_S_CENSUS_BLOCK_GROUP_METADATA_WITH_GEOMETRY` (`census_db`).
+  - [ ] Sem esse listing, o mapa fica sem contornos e a Gold dos eletropostos (passo 18) é pulada (readiness `CHARGING_GOLD` = WARN).
 
 - [ ] **5. Chave da API do NREL (passo 15)**
   - [ ] Ter a chave em mãos (o valor não pode ser lido do secret da conta antiga).
@@ -42,9 +43,10 @@ Marque cada item ao concluir. Referência: README (How to run) e o topo do `depl
   - [ ] Prever ~20 min a mais no passo 16 na primeira vez (deployment + runtime do Openflow).
   - [ ] Primeira execução do bloco que cria e configura o conector: conferir `SHOW OPENFLOW CONNECTORS IN ACCOUNT;` com status `RUNNING`.
   - [ ] Conferir a Bronze: `SELECT COUNT_IF(NOT _SNOWFLAKE_DELETED) FROM EV_DEMO.BRONZE_AFDC.EV_CHARGING_STATION;` igual ao `kept` da última linha de `EV_DEMO.OPS.AFDC_LOAD_RUNS`.
-  - [ ] Readiness como ACCOUNTADMIN: `CALL EV_DEMO.OPS.SP_DEMO_READINESS();` com 14/14 PASS (fora da janela 08–20h de São Paulo, `OPENFLOW_CDC` e `CHARGING_PG` podem dar WARN).
+  - [ ] Passos 17–19 rodam em seguida, sem ação manual: Silver dos eletropostos (`SELECT` e `CHANGE_TRACKING` na Bronze do Openflow), Gold dbt `tag:charging` e procedures da aba 8 do app. Depois deles rodam a Semantic View (10), o agente (11) e o baseline + readiness (13).
+  - [ ] Readiness como ACCOUNTADMIN: `CALL EV_DEMO.OPS.SP_DEMO_READINESS();` com 16/16 PASS (fora da janela 08–20h de São Paulo, `OPENFLOW_CDC` e `CHARGING_PG` podem dar WARN).
   - [ ] Abrir o app `EV_DEMO.SEMANTIC.EV_INSIGHTS_APP` e conferir as abas.
 
 ## Depois de validada a conta nova
 
-- [ ] Rodar `sql/teardown_account_objects.sql` na conta antiga (HRRADIZ.YA34861) e desativá-la.
+- [ ] Rodar `sql/teardown_account_objects.sql` na conta antiga (HRRADIZ.YA34861) e desativá-la. Lembrete agendado: task `EV_DEMO.OPS.T_REMINDER_OLD_ACCOUNT` envia e-mail em 27/12 às 09:00 (São Paulo).

@@ -7,10 +7,10 @@ Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 > Deploy: `deploy.sql` (single idempotent entry point, see How to run).
 >
 > Status: Part 1 (medallion, orchestration, DQ, alerts, cost, Iceberg, sharing,
-> Streamlit) and Part 2 (Semantic View, Cortex Agent, chat) implemented and
-> tested. Open items are tracked in `docs/requirements_validation.md`
-> (active: Openflow bonus, DEV/PROD; documentation phase: data-flow diagram,
-> architecture, CI/CD).
+> Streamlit), Part 2 (Semantic View, Cortex Agent, chat) and the Openflow CDC
+> bonus (charging stations, Bronze to Gold, app, Semantic View and agent)
+> implemented and tested. Open items are tracked in `docs/requirements_validation.md`
+> (active: DEV/PROD; documentation phase: data-flow diagram, architecture, CI/CD).
 
 ## Architecture at a glance
 
@@ -25,7 +25,8 @@ Cortex Code in Snowsight for the Snowflake SI Partner Solutions Engineer panel.
 | Gold (CDC) | `DIM_CHARGING_STATION`, `FACT_CHARGING_COUNTY`, `V_CHARGING_COUNTY_SNAPSHOT` (dbt, tag `charging`)                                             | Native                                | dbt → Dynamic Table, `INCREMENTAL`, 15 min |
 | Gold      | `DIM_MODEL`, `DIM_GEOGRAPHY`, `DIM_UTILITY`, `DIM_SNAPSHOT`, `FACT_EV_REGISTRATION`, `BRIDGE_REGISTRATION_UTILITY`, `FACT_AGG_MODEL_CITY` + views | Native                                | dbt → Dynamic Table, `INCREMENTAL`      |
 
-Key decisions (details and trade-offs in `docs/cortex_code_journey/`):
+Key decisions (consolidated trade-offs per component in `docs/trade_offs.md`;
+daily details in `docs/cortex_code_journey/`):
 
 - Socrata positional JSON is parsed at **ingestion** (Snowpark) so Silver is
   plain SQL with **incremental** refresh: each monthly file only processes its
@@ -35,14 +36,38 @@ Key decisions (details and trade-offs in `docs/cortex_code_journey/`):
   Streamlit, Data Sharing).
 - Silver keeps **all monthly snapshots**: key `(dol_vehicle_id, snapshot_date)`.
 
+### Charging stations: trade-offs
+
+| Decision | Why | Cost / limit |
+| --- | --- | --- |
+| Openflow log-based CDC (Postgres WAL → Bronze) | Inserts, updates and deletes land in Bronze in seconds, without polling or full reloads | Openflow control pool runs 24 h; runtime only in the 08–20 h window |
+| Snowflake Postgres as the source, not API → Bronze | Simulates a real OLTP system of record; shows Postgres + Openflow in the same account | One more service (`EV_PG`) to run and pay for |
+| Soft deletes (`_SNOWFLAKE_DELETED`) | Removed stations keep their history in Bronze and Silver (`is_active = FALSE`) | Gold filters active rows; tables only grow |
+| `row_hash` without NREL `updated_at` | NREL bumps `updated_at` on unchanged rows; hashing it created ~2,800 false updates per load | A change only in `updated_at` is not replicated |
+| Daily 97–99% random sample, seeded by date | Real inserts/deletes every day for the demo; same date = same sample | Demo-only behavior; production would load the full set |
+| Silver DQ quarantine as `UNION ALL` per rule | `LATERAL FLATTEN` over the CDC table failed incremental refresh (internal error 300010) | One branch per rule in the DT definition |
+| County by geometry (`CONTAINS`, else `NEAREST`) | Consistent with the map shapes; does not depend on the API's free-text county | 8 stations outside every polygon get the nearest county |
+| 2023 EV snapshots × 2026 stations | Accepted simplification for the demo: no period alignment | EVs per charger mixes two dates |
+| Silver as Iceberg on GCS, Gold native | Same open-format decision as the EV pipeline | Cross-cloud writes; no Fail-safe on Iceberg |
+
+The same table is in the app (tab 8, "Design trade-offs"); the end-to-end flow
+is in tab 1 (Lineage → "Charging stations (Openflow CDC)").
+
 ## Repository layout
 
 ```
-Source/                      source files (EV JSON export, ISO 3780 WMI ranges)
-sql/                         deployment scripts, run in numeric order
+deploy.sql                   single deploy entry point (config block + step list)
+demo_script.sql              SQL walkthrough for the live demo
+Source/                      source files (EV JSON exports Jan/Feb/Mar 2023, ISO 3780 WMI ranges)
+sql/                         deployment steps (run by deploy.sql), teardown of account objects
 snowpark/ingest_socrata.py   Snowpark ingestion handler (source of truth)
-dbt_ev/                      dbt project for Gold (models, tests, macros)
-tests/                       SQL tests, fixtures and repo checks
+dbt_ev/                      dbt project for Gold (models, tests, macros; charging models in gold/charging/)
+ev_insights_app/             Streamlit app (container runtime)
+openflow/                    PostgreSQL JDBC driver for the Openflow CDC connector (step 16)
+tests/                       SQL tests, fixtures, app/Semantic View/agent tests, repo checks
+docs/trade_offs.md           consolidated trade-offs per component
+docs/requirements_validation.md  requirements vs implementation, open items
+docs/new_account_checklist.md    checklist to deploy in a new account
 docs/cortex_code_journey/    daily log: prompts, decisions, trade-offs
 ```
 
@@ -149,7 +174,9 @@ Openflow CDC (step 16): the Openflow gen 2 PostgreSQL CDC connector `EV_DEMO.OPE
 replicates `afdc.ev_charging_station` and `afdc.load_log` (publication `ev_afdc_pub`, slot
 `ev_afdc_slot`, replication role `openflow_cdc`) into `EV_DEMO.BRONZE_AFDC`: initial snapshot,
 then logical replication; merges into the destination tables run every minute on
-`<env_prefix>_OPENFLOW_WH` (XSMALL, 60 s auto-suspend) only when changes are waiting. Deletes are
+`<env_prefix>_OPENFLOW_WH` only when changes are waiting. Step 16 requests XSMALL with 60 s
+auto-suspend (`CREATE … IF NOT EXISTS`); in `ROCQMRF.VX45265` the warehouse exists as an
+**Adaptive** warehouse (no size or auto-suspend, billed per query), under `EV_DEMO_RM`. Deletes are
 soft: filter `NOT _SNOWFLAKE_DELETED`. Smallest infrastructure: runtime SMALL tier S1, 1 node; the
 deployment's control pool bills 24 h while it exists (not suspendable). Operating window
 (`openflow_window_*`, default 08:00–20:00 America/Sao_Paulo): `OPS.T_OPENFLOW_WINDOW_ON` resumes
@@ -224,8 +251,10 @@ business user ─► Streamlit "Ask (AI)" tab ─► SNOWFLAKE.CORTEX.DATA_AGENT
                                               │
                     Cortex Agent SEMANTIC.EV_ASSISTANT (response rules: language, month, caveats)
                       ├─ EV_Analyst  = Cortex Analyst over SEMANTIC.EV_REGISTRATIONS_SV
-                      │                (semi-additive metrics, SQL rules, 15 verified queries)
-                      │                └─► GOLD.V_FACT_REGISTRATION_SV + DIM_MODEL / DIM_GEOGRAPHY / DIM_SNAPSHOT
+                      │                (semi-additive metrics, SQL rules, 21 verified queries:
+                      │                 15 registrations + 6 charging stations)
+                      │                ├─► GOLD.V_FACT_REGISTRATION_SV + DIM_MODEL / DIM_GEOGRAPHY / DIM_SNAPSHOT
+                      │                └─► GOLD.V_CHARGING_COUNTY_SNAPSHOT + DIM_CHARGING_STATION (step 18)
                       └─ data_to_chart (Vega-Lite from the Analyst result)
 answer = text + chart + table + generated SQL (verified query flag) + follow-up suggestions
 ```
@@ -248,6 +277,6 @@ Dynamic Tables with GEOGRAPHY columns are full-refresh only.
 | `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation                                                                                         |
 | `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                                                                                                    |
 | `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                                                                                                |
-| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 7 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
-| `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 12 new questions (PT/EN, with traps) → runs the generated SQL and compares with a reference query on Gold                                                         |
-| `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, out-of-scope)                 |
+| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 9 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
+| `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 15 questions (PT/EN, with traps; 3 on charging stations) → runs the generated SQL and compares with a reference query on Gold                                                         |
+| `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, chargers in Seattle as today's AFDC data, out-of-scope)                 |

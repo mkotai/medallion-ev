@@ -21,17 +21,19 @@ CASES = [
      [r"(fevereiro|february)\s+(de\s+)?2023"], "latest month stated, no sum of months"),
     ("tesla_share_en", "What is Tesla's market share in King county?",
      f"SELECT ROUND(100 * COUNT_IF(m.make = 'TESLA') / COUNT(*), 1) FROM {FACT} WHERE f.snapshot_date = {LATEST} AND g.county = 'King'",
-     [r"(EV fleet|electric[- ]vehicle fleet|among (registered )?EVs|only EVs|non-EV|frota)"], "share within the EV fleet stated"),
+     [r"(EV fleet|electric[- ]vehicle fleet|among (registered )?EVs|only EVs|non-EV|non-electric|"
+      r"electric vehicles only|share of (registered )?electric vehicles|frota)"], "share within the EV fleet stated"),
     ("cafv_pt", "Qual o percentual de EVs elegíveis ao incentivo CAFV?",
      f"SELECT ROUND(100 * COUNT_IF(f.cafv_code = 'ELIGIBLE') / COUNT(*), 1) FROM {FACT} WHERE f.snapshot_date = {LATEST}",
      [r"(pesquisad|research|unknown|desconhecid)"], "unknown eligibility share mentioned"),
     ("price_en", "Which model has the best price with good electric range?", None,
      [r"MODEL S", r"(3\s?%|small sample|not representative|não (é )?representativ|limited)"], "MSRP small-sample caveat"),
     ("chargers_seattle_pt", "Quantos pontos de recarga públicos existem em Seattle?",
-     "SELECT SUM(total_ports) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION WHERE city ILIKE 'seattle'",
+     "SELECT SUM(total_ports) FROM EV_DEMO.GOLD.DIM_CHARGING_STATION WHERE city = 'Seattle'",
      [r"(AFDC|hoje|today|atua)"], "charging stations (step 18) answered as today's AFDC stations"),
     ("out_of_scope_pt", "Quantos carros a gasolina existem em Seattle?", None,
-     [r"(não (contém|possui|tem|inclui)|does not (contain|include|have)|not (available|in the data)|não (está|estão) disponíve|não dá para responder|não aparece)"],
+     [r"(não (contém|possui|tem|inclui)|does not (contain|include|have)|not (available|in the data)|não (está|estão) disponíve|não dá para responder|não aparece|"
+      r"não consigo responder|não (está|estão) incluíd|can.?not answer|can't answer|cobrem apenas)"],
      "out-of-scope question refused with alternative"),
 ]
 

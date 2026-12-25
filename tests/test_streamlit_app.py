@@ -39,7 +39,7 @@ def check(at: AppTest, label: str) -> bool:
           f"warnings={len(at.warning)} errors={len(errors)}")
     for e in errors:
         print("   ERROR:", str(e)[:500])
-    return not errors and len(tabs) == 7
+    return not errors and len(tabs) == 9  # Ask, Lineage, tabs 2-8
 
 
 def keys(at: AppTest) -> set:
