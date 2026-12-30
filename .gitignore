@@ -12,3 +12,7 @@ __pycache__/
 dbt_ev/target/
 dbt_ev/logs/
 dbt_ev/dbt_packages/
+
+# Openflow JDBC driver: required by deploy step 16, must stay versioned
+!openflow/
+!openflow/*.jar

@@ -50,8 +50,8 @@ daily details in `docs/cortex_code_journey/`):
 | 2023 EV snapshots × 2026 stations | Accepted simplification for the demo: no period alignment | EVs per charger mixes two dates |
 | Silver as Iceberg on GCS, Gold native | Same open-format decision as the EV pipeline | Cross-cloud writes; no Fail-safe on Iceberg |
 
-The same table is in the app (tab 8, "Design trade-offs"); the end-to-end flow
-is in tab 1 (Lineage → "Charging stations (Openflow CDC)").
+The same table is in the app (tab 1, Lineage → "Charging stations (Openflow CDC)",
+expander "Design trade-offs"), next to the end-to-end flow.
 
 ## Repository layout
 
@@ -208,10 +208,12 @@ stations and the county shapes exist; step 18 builds them. Skipped (readiness WA
 or without the census listing.
 
 Charging stations in the consumption layer: app tab 3 map gains **Chargers**, **Fast chargers** and
-**EVs per charger** (`V_CHARGING_COUNTY_SNAPSHOT`, full card on hover); app tab **8. Charging stations
-(CDC)** shows the live flow (AFDC API → Postgres → Openflow → Bronze → Silver → Gold), KPIs (CDC latency,
-Postgres = Bronze = Silver = Gold, window), changes per load, latest inserts/deletes and the station
-quarantine, plus **Simulate a change at the source** / **Restore today's data** (step 19). Semantic View:
+**EVs per charger** (`V_CHARGING_COUNTY_SNAPSHOT`, full card on hover). Tabs 1 (Lineage), 5 (Operations)
+and 6 (Data quality) have a **Pipeline** selector, "EV registrations (batch)" / "Charging stations (Openflow
+CDC)": the CDC view of tab 5 shows the live flow (AFDC API → Postgres → Openflow → Bronze → Silver → Gold),
+KPIs (CDC latency, window), changes per load, latest inserts/deletes and **Simulate a change at the source** /
+**Restore today's data** (step 19); tab 6 shows the station rules and quarantine, freshness and the
+Postgres = Bronze = Silver = Gold reconciliation; tab 1 the lineage and the design trade-offs. Semantic View:
 `charging_by_county` (EVs already aggregated per county, so EVs per charger never fans out) and
 `charging_stations`; 6 charging verified queries (2 onboarding); agent instructions say stations are
 today's AFDC data and EVs per charger is an approximation.
@@ -277,6 +279,6 @@ Dynamic Tables with GEOGRAPHY columns are full-refresh only.
 | `dbt_ev/tests/` + `schema.yml`            | Keys, relationships, `COUNT(*) = COUNT(DISTINCT)` at aggregate grain, Gold ⇄ Silver reconciliation                                                                                         |
 | `tests/test_dq_quarantine.sql`            | Negative test: defective records are quarantined and kept out of Silver                                                                                                                    |
 | `tests/check_sp_in_sync.py`               | Fails if the procedure body in `sql/02_bronze.sql` drifts from `snowpark/ingest_socrata.py`                                                                                                |
-| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 9 tabs × every snapshot, no exceptions; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
+| `tests/test_streamlit_app.py`             | Headless run of the app (`AppTest`, real account): 8 tabs × every snapshot, no exceptions; CDC view of tabs 1, 5 and 6; 2-turn chat (number, SQL, follow-up context); `--cycle` clicks Load → waits for the DAG → Reset |
 | `tests/test_semantic_view.py`             | Cortex Analyst accuracy: 15 questions (PT/EN, with traps; 3 on charging stations) → runs the generated SQL and compares with a reference query on Gold                                                         |
 | `tests/test_agent.py`                     | Cortex Agent via `DATA_AGENT_RUN` as `EV_ANALYST`: expected number in the answer text + required caveats (month, EV-fleet share, CAFV unknowns, MSRP sample, chargers in Seattle as today's AFDC data, out-of-scope)                 |

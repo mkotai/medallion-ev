@@ -309,7 +309,7 @@ CDC_DECLARED_EDGES = [
     ("SILVER.EV_STATION_QUARANTINE", "SEMANTIC.EV_INSIGHTS_APP", "DYNAMIC_TABLE", "STREAMLIT"),
 ]
 CDC_CLUSTER_ORDER = ["SOURCE", "OPENFLOW", "BRONZE", "SILVER", "GOLD", "SEMANTIC", "CONSUME"]
-# Tab 8 expander; same list as README "Charging stations: trade-offs"
+# Lineage tab (charging stations view) expander; same list as README "Charging stations: trade-offs"
 CDC_TRADE_OFFS = [
     ("Openflow log-based CDC (Postgres WAL -> Bronze)",
      "Inserts, updates and deletes land in Bronze in seconds, without polling or full reloads",
@@ -359,6 +359,7 @@ def load_lineage_edges() -> pd.DataFrame:
         FROM e
         WHERE source_object_database = 'EV_DEMO' AND target_object_database = 'EV_DEMO'
           AND source_object_schema <> 'OPS' AND target_object_schema <> 'OPS'
+          AND src <> tgt
         """, ttl=0)
 
 
@@ -954,7 +955,7 @@ def watch_data_version() -> None:
         st.rerun(scope="app")
 
 
-# ---------- Tab 8: charging stations CDC (AFDC -> Postgres -> Openflow -> Bronze -> Silver -> Gold) ----------
+# ---------- Charging stations CDC (AFDC -> Postgres -> Openflow -> Bronze -> Silver -> Gold): tabs 5 and 6 ----------
 
 @st.cache_data(ttl="10m")
 def load_afdc_runs() -> pd.DataFrame:
@@ -1061,6 +1062,23 @@ def cdc_flow_dot(s: dict) -> str:
     edges = ' "API" -> "TASK" -> "PG" -> "OF" -> "BR" -> "SI" -> "GO";'
     return ("digraph { rankdir=LR; node [shape=box, style=\"rounded,filled\", fontname=Helvetica, fontsize=10]; "
             + body + edges + " }")
+
+
+PIPELINES = ["EV registrations (batch)", "Charging stations (Openflow CDC)"]
+
+
+def pipeline_selector(key: str) -> bool:
+    # True = charging stations (CDC) view; same choice as in the Lineage tab
+    choice = st.segmented_control("Pipeline", PIPELINES, default=PIPELINES[0], key=key) or PIPELINES[0]
+    return choice == PIPELINES[1]
+
+
+def cdc_state_or_none():
+    try:
+        return load_cdc_state()
+    except Exception as exc:  # noqa: BLE001 - optional layer (steps 15-19)
+        st.info(f"Charging stations CDC is not deployed in this account ({exc}).", icon=":material/info:")
+        return None
 
 
 def afdc_change(mode: str) -> None:
@@ -1215,14 +1233,14 @@ with head_l:
 
 TAB_LABELS = [
     "Ask (AI)", "1. Lineage", "2. Monthly adoption", "3. BEV x PHEV by county", "4. Price & Range",
-    "5. Operations", "6. Data quality", "7. FinOps", "8. Charging stations (CDC)",
+    "5. Operations", "6. Data quality", "7. FinOps",
 ]
 try:
     # Chat and Lineage come first, but the app opens on Monthly adoption
-    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops, tab_cdc = st.tabs(
+    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops = st.tabs(
         TAB_LABELS, default="2. Monthly adoption")
 except TypeError:  # older Streamlit without st.tabs(default=)
-    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops, tab_cdc = st.tabs(TAB_LABELS)
+    tab_ask, tab_lineage, tab1, tab2, tab_price, tab_ops, tab_dq, tab_finops = st.tabs(TAB_LABELS)
 
 # ---------- Tab 4 views (Price / Range selector) ----------
 def range_view() -> None:
@@ -1500,8 +1518,11 @@ with tab_lineage:
             "Solid edges: Snowflake lineage (SNOWFLAKE.CORE.GET_LINEAGE), from the Openflow-owned Bronze table to "
             "Silver, Gold (dbt) and the Semantic View. Dashed edges: declared by the project, outside Snowflake "
             "lineage (NREL AFDC API, daily load task and procedure into Snowflake Postgres, Openflow CDC connector "
-            "and its 08-20h window tasks, agent and app). Live state and trade-offs: tab 8."
+            "and its 08-20h window tasks, agent and app). Live state: tab 5; data quality: tab 6 (pipeline 'Charging stations')."
         )
+        with st.expander("Design trade-offs (charging stations CDC)", icon=":material/balance:"):
+            st.dataframe(pd.DataFrame(CDC_TRADE_OFFS, columns=["DECISION", "WHY", "COST / LIMIT"]),
+                         hide_index=True, width="stretch")
     else:
         st.caption(
             "Solid edges: Snowflake lineage (SNOWFLAKE.CORE.GET_LINEAGE). Dashed edges: declared by the project, "
@@ -1535,7 +1556,7 @@ with tab_lineage:
                "Row-level audit trail (source file to Gold, by load_id) is in tab 6, section 6.")
 
 # ---------- Tab 5: operations (is the pipeline healthy?) ----------
-with tab_ops:
+def render_ops_batch() -> None:
     runs = load_runs()
     modes = load_refresh_modes()
     ops_alerts = load_alert_history()
@@ -1573,7 +1594,7 @@ with tab_ops:
     st.caption("Data quality evidence is in tab 6; cost and guardrails are in tab 7.")
 
 # ---------- Tab 6: data quality (one section per PDF validation type) ----------
-with tab_dq:
+def render_dq_batch() -> None:
     with st.spinner("Loading data quality evidence..."):
         dq = load_dq()
         runs_dq = load_runs()
@@ -1659,7 +1680,8 @@ with tab_dq:
     ru_l, ru_r = st.columns(2)
     with ru_l:
         st.markdown("**Rule catalog**")
-        st.dataframe(load_rules(), hide_index=True, width="stretch")
+        rules = load_rules()
+        st.dataframe(rules[~rules["RULE_CODE"].str.startswith("STATION_")], hide_index=True, width="stretch")
     with ru_r:
         st.markdown("**Quarantine by rule and snapshot**")
         st.dataframe(quarantine, hide_index=True, width="stretch")
@@ -1851,91 +1873,157 @@ with tab_finops:
         st.dataframe(load_cost(), hide_index=True, width="stretch")
 
 
-# ---------- Tab 8: charging stations CDC ----------
-with tab_cdc:
-    try:
-        cdc = load_cdc_state()
-    except Exception as exc:  # noqa: BLE001 - optional layer (steps 15-19)
-        cdc = None
-        st.info(f"Charging stations CDC is not deployed in this account ({exc}).", icon=":material/info:")
-    if cdc is not None:
-        st.subheader("Charging stations: AFDC API -> Snowflake Postgres -> Openflow CDC -> Bronze -> Silver -> Gold")
-        st.graphviz_chart(cdc_flow_dot(cdc), width="stretch")
-        st.caption("Green: stage healthy and in sync with the previous one. Soft deletes: removed stations stay in "
-                   "Bronze/Silver with _SNOWFLAKE_DELETED / is_active = FALSE; Gold keeps active stations only.")
-        with st.expander("Design trade-offs (charging stations CDC)", icon=":material/balance:"):
-            st.dataframe(pd.DataFrame(CDC_TRADE_OFFS, columns=["DECISION", "WHY", "COST / LIMIT"]),
-                         hide_index=True, width="stretch")
+# ---------- Tabs 5 and 6, charging stations (Openflow CDC) view ----------
+def render_ops_cdc() -> None:
+    cdc = cdc_state_or_none()
+    if cdc is None:
+        return
+    runs = load_afdc_runs()
+    last = runs.iloc[0] if len(runs) else None
+    k = st.columns(5)
+    k[0].metric("Active stations (Gold)", f"{int(cdc['GOLD']):,}")
+    k[1].metric("Last AFDC load", f"{last['RUN_AT_BRT']:%d/%m %H:%M}" if last is not None else "-",
+                last["STATUS"] if last is not None else None, delta_color="off")
+    lat = last["REPLICATION_S"] if last is not None else None
+    k[2].metric("CDC latency (Postgres -> Bronze)", f"{int(lat)} s" if pd.notna(lat) else "pending")
+    in_sync = cdc["PG_ROWS"] == cdc["BRONZE"] == cdc["SILVER"] == cdc["GOLD"]
+    k[3].metric("Postgres = Bronze = Silver = Gold", "OK" if in_sync else "syncing")
+    k[4].metric("Openflow window", "open" if cdc["IN_WINDOW"] else "closed",
+                f"{cdc['W_START']}h-{cdc['W_END']}h BRT", delta_color="off")
 
-        runs = load_afdc_runs()
-        last = runs.iloc[0] if len(runs) else None
-        k = st.columns(5)
-        k[0].metric("Active stations (Gold)", f"{int(cdc['GOLD']):,}")
-        k[1].metric("Last AFDC load", f"{last['RUN_AT_BRT']:%d/%m %H:%M}" if last is not None else "-",
-                    last["STATUS"] if last is not None else None, delta_color="off")
-        lat = last["REPLICATION_S"] if last is not None else None
-        k[2].metric("CDC latency (Postgres -> Bronze)", f"{int(lat)} s" if pd.notna(lat) else "pending")
-        in_sync = cdc["PG_ROWS"] == cdc["BRONZE"] == cdc["SILVER"] == cdc["GOLD"]
-        k[3].metric("Postgres = Bronze = Silver = Gold", "OK" if in_sync else "syncing")
-        k[4].metric("Openflow window", "open" if cdc["IN_WINDOW"] else "closed",
-                    f"{cdc['W_START']}h-{cdc['W_END']}h BRT", delta_color="off")
+    st.subheader("Live flow: AFDC API -> Snowflake Postgres -> Openflow CDC -> Bronze -> Silver -> Gold")
+    st.graphviz_chart(cdc_flow_dot(cdc), width="stretch")
+    st.caption("Green: stage healthy and in sync with the previous one. Soft deletes: removed stations stay in "
+               "Bronze/Silver with _SNOWFLAKE_DELETED / is_active = FALSE; Gold keeps active stations only.")
 
-        with st.container(border=True):
-            st.markdown("**Live demo: change the source and watch the CDC**")
-            if st.session_state.get("afdc_in_flight"):
-                st.info("Change applied in Postgres: replicating...", icon=":material/hourglass_top:")
-                poll_cdc()
-            elif not cdc["IN_WINDOW"]:
-                st.warning("Outside the Openflow window: the runtime is suspended, changes would wait in the "
-                           "replication slot. Try between " f"{cdc['W_START']}h and {cdc['W_END']}h (BRT).",
-                           icon=":material/schedule:")
-            else:
-                b1, b2 = st.columns(2)
-                with b1.popover("Simulate a change at the source", icon=":material/sync_alt:"):
-                    st.write("Run an AFDC load with a fictitious date: a different random 97-99% sample, so a "
-                             "few percent of the stations are inserted and deleted in Postgres.")
-                    if st.button("Confirm simulation", type="primary", key="afdc_sim"):
-                        afdc_change("SIMULATE")
-                        st.session_state["afdc_in_flight"] = True
-                        st.rerun()
-                with b2.popover("Restore today's data", icon=":material/restart_alt:"):
-                    st.write("Run the AFDC load with today's date (back to the daily sample).")
-                    if st.button("Confirm restore", type="primary", key="afdc_restore"):
-                        afdc_change("RESTORE")
-                        st.session_state["afdc_in_flight"] = True
-                        st.rerun()
-            msg = st.session_state.pop("afdc_msg", None)
-            if msg:
-                st.caption(f"{msg[0].lower()} result: {msg[1]}")
-
-        st.subheader("Changes per AFDC load (source) and arrival in Bronze")
-        if len(runs):
-            chart = numeric(runs.melt(id_vars="RUN_AT_BRT", value_vars=["INSERTED", "UPDATED", "DELETED"],
-                                      var_name="CHANGE", value_name="ROWS"), ["ROWS"])
-            # x = load time; axis labels as weekday + day of month, e.g. "Thu 24"
-            st.altair_chart(
-                alt.Chart(chart).mark_bar().encode(
-                    x=alt.X("RUN_AT_BRT:T", title="AFDC load (BRT)",
-                            axis=alt.Axis(format="%a %d", labelAngle=0, tickCount="day")),
-                    xOffset="CHANGE:N",
-                    y=alt.Y("ROWS:Q", title="Rows"),
-                    color=alt.Color("CHANGE:N", title="Change"),
-                    tooltip=[alt.Tooltip("RUN_AT_BRT:T", title="Load", format="%a %d %H:%M"),
-                             "CHANGE:N", alt.Tooltip("ROWS:Q", format=",")],
-                ),
-                width="stretch",
-            )
-            st.dataframe(runs, hide_index=True, width="stretch")
-            st.caption("Each load writes afdc.load_log in Postgres; REPLICATION_S = seconds until that row arrived "
-                       "in BRONZE_AFDC (Openflow). Updates count only attribute changes (NREL updated_at is not "
-                       "hashed). Loads with a far-future LOAD_DATE are demo simulations.")
-
-        st.subheader("Latest changes applied (Silver, last 2 days)")
-        changes = load_station_changes()
-        if changes.empty:
-            st.caption("No inserts or deletes in the last 2 days.")
+    with st.container(border=True):
+        st.markdown("**Live demo: change the source and watch the CDC**")
+        if st.session_state.get("afdc_in_flight"):
+            st.info("Change applied in Postgres: replicating...", icon=":material/hourglass_top:")
+            poll_cdc()
+        elif not cdc["IN_WINDOW"]:
+            st.warning("Outside the Openflow window: the runtime is suspended, changes would wait in the "
+                       "replication slot. Try between " f"{cdc['W_START']}h and {cdc['W_END']}h (BRT).",
+                       icon=":material/schedule:")
         else:
-            st.dataframe(changes, hide_index=True, width="stretch")
+            b1, b2 = st.columns(2)
+            with b1.popover("Simulate a change at the source", icon=":material/sync_alt:"):
+                st.write("Run an AFDC load with a fictitious date: a different random 97-99% sample, so a "
+                         "few percent of the stations are inserted and deleted in Postgres.")
+                if st.button("Confirm simulation", type="primary", key="afdc_sim"):
+                    afdc_change("SIMULATE")
+                    st.session_state["afdc_in_flight"] = True
+                    st.rerun()
+            with b2.popover("Restore today's data", icon=":material/restart_alt:"):
+                st.write("Run the AFDC load with today's date (back to the daily sample).")
+                if st.button("Confirm restore", type="primary", key="afdc_restore"):
+                    afdc_change("RESTORE")
+                    st.session_state["afdc_in_flight"] = True
+                    st.rerun()
+        msg = st.session_state.pop("afdc_msg", None)
+        if msg:
+            st.caption(f"{msg[0].lower()} result: {msg[1]}")
 
-        st.subheader("Data quality of the stations")
-        st.dataframe(load_station_quarantine(), hide_index=True, width="stretch")
+    st.subheader("Loads: changes per AFDC load (source) and arrival in Bronze")
+    if len(runs):
+        chart = numeric(runs.melt(id_vars="RUN_AT_BRT", value_vars=["INSERTED", "UPDATED", "DELETED"],
+                                  var_name="CHANGE", value_name="ROWS"), ["ROWS"])
+        # x = load time; axis labels as weekday + day of month, e.g. "Thu 24"
+        st.altair_chart(
+            alt.Chart(chart).mark_bar().encode(
+                x=alt.X("RUN_AT_BRT:T", title="AFDC load (BRT)",
+                        axis=alt.Axis(format="%a %d", labelAngle=0, tickCount="day")),
+                xOffset="CHANGE:N",
+                y=alt.Y("ROWS:Q", title="Rows"),
+                color=alt.Color("CHANGE:N", title="Change"),
+                tooltip=[alt.Tooltip("RUN_AT_BRT:T", title="Load", format="%a %d %H:%M"),
+                         "CHANGE:N", alt.Tooltip("ROWS:Q", format=",")],
+            ),
+            width="stretch",
+        )
+        st.dataframe(runs, hide_index=True, width="stretch")
+        st.caption("Each load writes afdc.load_log in Postgres; REPLICATION_S = seconds until that row arrived "
+                   "in BRONZE_AFDC (Openflow). Updates count only attribute changes (NREL updated_at is not "
+                   "hashed). Loads with a far-future LOAD_DATE are demo simulations.")
+
+    st.subheader("Latest changes applied (Silver, last 2 days)")
+    changes = load_station_changes()
+    if changes.empty:
+        st.caption("No inserts or deletes in the last 2 days.")
+    else:
+        st.dataframe(changes, hide_index=True, width="stretch")
+    st.caption("Data quality of the stations is in tab 6 (pipeline \"Charging stations\"); the end-to-end "
+               "lineage and the design trade-offs are in tab 1.")
+
+
+def render_dq_cdc() -> None:
+    cdc = cdc_state_or_none()
+    if cdc is None:
+        return
+    runs = load_afdc_runs()
+    quarantine = load_station_quarantine()
+    last = runs.iloc[0] if len(runs) else None
+    critical = int(quarantine.loc[quarantine["SEVERITY"] == "CRITICAL", "STATIONS"].sum()) if len(quarantine) else 0
+    in_sync = cdc["PG_ROWS"] == cdc["BRONZE"] == cdc["SILVER"] == cdc["GOLD"]
+    hours = ((pd.Timestamp.now(tz=BRT).tz_localize(None) - last["RUN_AT_BRT"]).total_seconds() / 3600
+             if last is not None else None)
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Station rules", f"{len(station_rules(load_rules()))}")
+    k2.metric("Critical stations in quarantine", critical)
+    k3.metric("Postgres = Bronze = Silver = Gold", "OK" if in_sync else "syncing")
+    k4.metric("Hours since last AFDC load", f"{hours:.0f}" if hours is not None else "-")
+
+    st.subheader("2. Completeness, validity and consistency rules")
+    st.caption("Same rule catalog as the EV pipeline (GOVERNANCE.DQ_RULES, codes STATION_*). CRITICAL stations "
+               "are kept out of the Silver; WARNING stations stay in with a flag. One UNION ALL branch per rule "
+               "in SILVER.EV_STATION_QUARANTINE keeps the Dynamic Table incremental.")
+    ru_l, ru_r = st.columns(2)
+    with ru_l:
+        st.markdown("**Rule catalog (stations)**")
+        st.dataframe(station_rules(load_rules()), hide_index=True, width="stretch")
+    with ru_r:
+        st.markdown("**Quarantine by rule**")
+        st.dataframe(quarantine, hide_index=True, width="stretch")
+
+    st.subheader("4. Freshness")
+    st.caption("Daily load OPS.T_LOAD_AFDC_PG (06:00 PST); Openflow replicates within the 08-20h BRT window.")
+    f1, f2 = st.columns(2)
+    f1.metric("Last AFDC load", f"{last['RUN_AT_BRT']:%d/%m %H:%M}" if last is not None else "-",
+              last["STATUS"] if last is not None else None, delta_color="off")
+    lat = last["REPLICATION_S"] if last is not None else None
+    f2.metric("Replication Postgres -> Bronze", f"{int(lat)} s" if pd.notna(lat) else "pending")
+
+    st.subheader("5. Row count reconciliation (Postgres = Bronze = Silver = Gold, active stations)")
+    r = st.columns(4)
+    for c, (label, key) in zip(r, [("Postgres", "PG_ROWS"), ("Bronze", "BRONZE"), ("Silver", "SILVER"),
+                                   ("Gold", "GOLD")]):
+        ok = cdc[key] == cdc["PG_ROWS"]
+        c.metric(label, f"{int(cdc[key]):,}", "in sync" if ok else "waiting", delta_color="normal" if ok else "off")
+    if len(runs):
+        st.dataframe(runs[["RUN_AT_BRT", "LOAD_DATE", "STATUS", "STATIONS_READ", "KEPT", "PG_ROWS"]],
+                     hide_index=True, width="stretch")
+    st.caption("Bronze and Silver also keep removed stations (soft deletes); the counts above are active stations. "
+               "Readiness checks CHARGING_SILVER and CHARGING_GOLD run the same reconciliation.")
+
+    st.subheader("6. Lineage and auditability")
+    st.caption("afdc.load_log (Postgres) is replicated to BRONZE_AFDC.LOAD_LOG: every load is traceable from the "
+               "API call to Bronze. Object lineage: tab 1, pipeline \"Charging stations (Openflow CDC)\".")
+
+
+def station_rules(rules: pd.DataFrame) -> pd.DataFrame:
+    return rules[rules["RULE_CODE"].str.startswith("STATION_")]
+
+
+with tab_ops:
+    if pipeline_selector("ops_pipeline"):
+        render_ops_cdc()
+    else:
+        render_ops_batch()
+
+with tab_dq:
+    if pipeline_selector("dq_pipeline"):
+        with st.spinner("Loading data quality evidence..."):
+            render_dq_cdc()
+    else:
+        render_dq_batch()

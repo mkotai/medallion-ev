@@ -106,7 +106,7 @@ USE SECONDARY ROLES NONE;
 
 -- -----------------------------------------------------------------------------
 -- [5b] OPENFLOW CDC — charging stations: Postgres -> Openflow -> Bronze -> Silver -> Gold
---      (live changes: app tab 8, "Simulate a change at the source" / "Restore")
+--      (live changes: app tab 5 Operations, pipeline "Charging stations", "Simulate a change" / "Restore")
 -- -----------------------------------------------------------------------------
 -- Connector, runtime and Postgres state (window 08-20h America/Sao_Paulo)
 CALL EV_DEMO.OPS.SP_OPENFLOW_STATUS();

@@ -39,7 +39,7 @@ def check(at: AppTest, label: str) -> bool:
           f"warnings={len(at.warning)} errors={len(errors)}")
     for e in errors:
         print("   ERROR:", str(e)[:500])
-    return not errors and len(tabs) == 9  # Ask, Lineage, tabs 2-8
+    return not errors and len(tabs) == 8  # Ask, Lineage, tabs 2-7
 
 
 def keys(at: AppTest) -> set:
@@ -88,10 +88,23 @@ def chat_conversation() -> bool:
     return ok and check(at, "after chat")
 
 
+def cdc_views() -> bool:
+    # Pipeline selector of Lineage, Operations and Data quality on "Charging stations (Openflow CDC)"
+    at = new_app()
+    for key in ("lineage_pipeline", "ops_pipeline", "dq_pipeline"):
+        at.session_state[key] = "Charging stations (Openflow CDC)"
+    at.run()
+    subheaders = [h.value for h in at.subheader]
+    ok = any("Live flow" in h for h in subheaders) and any("Postgres = Bronze" in h for h in subheaders)
+    print(f"[cdc views] CDC sections rendered: {ok}")
+    return ok and check(at, "cdc views")
+
+
 def main() -> int:
     at = new_app().run()
     ok = check(at, "initial")
     ok &= chat_conversation()
+    ok &= cdc_views()
     snaps = at.selectbox[0].options if at.selectbox else []
     for s in snaps:
         at.selectbox[0].select(s).run()
